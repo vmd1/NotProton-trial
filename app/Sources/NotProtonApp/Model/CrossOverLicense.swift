@@ -25,19 +25,56 @@ enum CrossOverLicense {
     private static let licenseBase = "com.codeweavers.CrossOver"
 
     static let notActivatedTitle = String(localized: "CrossOver does not appear to be activated.")
-    static let trialUnsupported = String(localized: "The trial version is not supported.")
+    static let trialUnsupported = String(localized: "A CrossOver trial works until it ends.")
     static let notActivatedAdvice = "\(String(localized: "Please run CrossOver and try again.")) \(trialUnsupported)"
     static var notActivated: String { "\(notActivatedTitle) \(notActivatedAdvice)" }
 
+    static let expiredTitle = String(localized: "The CrossOver trial or license has expired.")
+    static var expired: String { "\(expiredTitle) \(String(localized: "Please run CrossOver and try again."))" }
+
+    // Honor system: the trial start is CrossOver's own FirstRunDate in an unsigned plist the
+    // user can edit, so unlike a signed license this only keeps honest users honest.
+    static let trialDays = 14
+    static let trialKey = "FirstRunDate"
+
     static let defaultOpenssl = "/usr/bin/openssl"
+
+    static func trialEnd(searchDirs: [URL]) -> Date? {
+        for dir in searchDirs {
+            let plist = dir.appending(path: "\(licenseBase).plist").path(percentEncoded: false)
+            guard let first = NSDictionary(contentsOfFile: plist)?[trialKey] as? Date else { continue }
+            return Calendar(identifier: .gregorian).date(byAdding: .day, value: trialDays, to: first)
+        }
+        return nil
+    }
+
+    // The [crossmac] expires= date of a license, as the end of that day. Nil when the file
+    // carries no readable date, which is left to the signature alone, as before.
+    static func expiry(ofLicenseAt path: String) -> Date? {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        var inSection = false
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") { inSection = line == "[crossmac]"; continue }
+            guard inSection, line.hasPrefix("expires=") else { continue }
+            let parts = line.dropFirst("expires=".count).split(separator: "/").compactMap { Int($0) }
+            guard parts.count == 3 else { return nil }
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = TimeZone(identifier: "UTC")!
+            guard let day = cal.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2])) else { return nil }
+            return cal.date(byAdding: .day, value: 1, to: day)
+        }
+        return nil
+    }
 
     static func check(
         crossOverRoot: URL,
         searchDirs: [URL] = defaultSearchDirs,
-        openssl: String = defaultOpenssl
+        openssl: String = defaultOpenssl,
+        now: Date = Date()
     ) -> Status {
         let status = evaluate(
-            crossOverRoot: crossOverRoot, searchDirs: searchDirs, openssl: openssl
+            crossOverRoot: crossOverRoot, searchDirs: searchDirs, openssl: openssl, now: now
         )
         AppLog.note("license: \(status.diagnostic)")
         return status
@@ -46,7 +83,8 @@ enum CrossOverLicense {
     private static func evaluate(
         crossOverRoot: URL,
         searchDirs: [URL],
-        openssl: String
+        openssl: String,
+        now: Date
     ) -> Status {
         let keyFile = crossOverRoot.appending(
             path: "share/crossover/data/tie.pub"
@@ -93,6 +131,13 @@ enum CrossOverLicense {
                 }
 
                 if result.succeeded {
+                    if let end = expiry(ofLicenseAt: license), end <= now {
+                        return Status(
+                            licensed: false,
+                            detail: expired,
+                            diagnostic: "the license in \(label) expired before today"
+                        )
+                    }
                     return Status(
                         licensed: true,
                         detail: String(localized: "CrossOver is activated."),
@@ -117,6 +162,22 @@ enum CrossOverLicense {
                 ?? "no signature beside the license in \(label) verified against this bundle"
         }
 
+        // No signed license. A license that was refused or has expired is not a trial.
+        if rejection == nil, let end = trialEnd(searchDirs: searchDirs) {
+            if end > now {
+                return Status(
+                    licensed: true,
+                    detail: String(localized: "CrossOver trial is active (honor-system check)."),
+                    diagnostic: "trial running until \(end.formatted(.iso8601))"
+                )
+            }
+            return Status(
+                licensed: false,
+                detail: expired,
+                diagnostic: "trial ended \(end.formatted(.iso8601))"
+            )
+        }
+
         return Status(
             licensed: false,
             detail: notActivated,
@@ -124,8 +185,10 @@ enum CrossOverLicense {
         )
     }
 
-    static func requireValid(for install: CrossOverInstall) throws {
-        let status = check(crossOverRoot: install.crossOverRoot)
+    static func requireValid(
+        for install: CrossOverInstall, searchDirs: [URL] = defaultSearchDirs
+    ) throws {
+        let status = check(crossOverRoot: install.crossOverRoot, searchDirs: searchDirs)
         guard status.licensed else {
             throw StepFailure(
                 step: String(localized: "Verify CrossOver license"),

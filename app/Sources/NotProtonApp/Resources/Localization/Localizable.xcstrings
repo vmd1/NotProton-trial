@@ -5989,18 +5989,18 @@
         }
       }
     },
-    "The trial version is not supported." : {
+    "A CrossOver trial works until it ends." : {
       "localizations" : {
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La versione di prova non è supportata."
+            "value" : "Una prova di CrossOver funziona finché non termina."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "The trial version is not supported."
+            "value" : "A CrossOver trial works until it ends."
           }
         }
       }

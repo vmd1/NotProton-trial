@@ -36,9 +36,9 @@ struct LocalizationTests {
     func pendingTranslationFallsBack() throws {
         let zh = try #require(chinese)
         let it = try #require(italian)
-        #expect(String(localized: "The trial version is not supported.", bundle: zh)
-            == "The trial version is not supported.")
-        #expect(String(localized: "The trial version is not supported.", bundle: it)
-            == "La versione di prova non è supportata.")
+        #expect(String(localized: "A CrossOver trial works until it ends.", bundle: zh)
+            == "A CrossOver trial works until it ends.")
+        #expect(String(localized: "A CrossOver trial works until it ends.", bundle: it)
+            == "Una prova di CrossOver funziona finché non termina.")
     }
 }

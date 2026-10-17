@@ -105,6 +105,52 @@ struct CrossOverLicenseTests {
         #expect(status.licensed)
     }
 
+    @Test("A signed license is refused once its expires= date has passed")
+    func expiredLicenseIsRefused() throws {
+        let fix = try Self.fixture()
+        defer { fix.remove() }
+        let license = try Self.writeLicense(in: fix.local)
+        try Self.sign(license, with: fix.key, digest: "-sha256", sidecar: "sha256")
+
+        let before = Date(timeIntervalSince1970: 32_472_144_000 - 172_800)  // 2998-12-30
+        let after = Date(timeIntervalSince1970: 32_472_144_000 + 2_592_000)  // 2999-01-31
+        let live = CrossOverLicense.check(crossOverRoot: fix.root, searchDirs: fix.searchDirs, now: before)
+        #expect(live.licensed)
+        let stale = CrossOverLicense.check(crossOverRoot: fix.root, searchDirs: fix.searchDirs, now: after)
+        #expect(!stale.licensed)
+        #expect(stale.detail == CrossOverLicense.expired)
+    }
+
+    @Test("With no license, a trial runs for trialDays from FirstRunDate and then stops")
+    func trialRunsThenEnds() throws {
+        let fix = try Self.fixture()
+        defer { fix.remove() }
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let plist = fix.local.appending(path: "\(Self.base).plist")
+        try (["FirstRunDate": start] as NSDictionary).write(to: plist)
+
+        func at(_ days: Int) -> CrossOverLicense.Status {
+            CrossOverLicense.check(
+                crossOverRoot: fix.root, searchDirs: fix.searchDirs,
+                now: start.addingTimeInterval(Double(days) * 86_400))
+        }
+        #expect(at(CrossOverLicense.trialDays - 1).licensed)
+        #expect(!at(CrossOverLicense.trialDays + 1).licensed)
+        #expect(at(CrossOverLicense.trialDays + 1).detail == CrossOverLicense.expired)
+    }
+
+    @Test("A refused license is not rescued by a running trial")
+    func refusedLicenseIsNotATrial() throws {
+        let fix = try Self.fixture()
+        defer { fix.remove() }
+        let plist = fix.local.appending(path: "\(Self.base).plist")
+        try (["FirstRunDate": Date()] as NSDictionary).write(to: plist)
+        try Self.writeLicense(in: fix.local)  // no signature beside it
+
+        let status = CrossOverLicense.check(crossOverRoot: fix.root, searchDirs: fix.searchDirs)
+        #expect(!status.licensed)
+    }
+
     @Test("A bundle carrying no verification key is named in the diagnostic")
     func missingKeyIsNamed() throws {
         let fix = try Self.fixture(withKey: false)
@@ -214,11 +260,12 @@ struct CrossOverLicenseTests {
 
         // A key generated for this fixture verifies no license on this machine, and a
         // machine with no license has nothing to find either.
-        let expected = CrossOverLicense.check(crossOverRoot: install.crossOverRoot)
+        let expected = CrossOverLicense.check(
+            crossOverRoot: install.crossOverRoot, searchDirs: fix.searchDirs)
         #expect(!expected.licensed)
 
         do {
-            try CrossOverLicense.requireValid(for: install)
+            try CrossOverLicense.requireValid(for: install, searchDirs: fix.searchDirs)
             Issue.record("requireValid accepted a bundle whose key verifies nothing")
         } catch let failure as StepFailure {
             #expect(failure.detail == expected.detail)

@@ -630,6 +630,53 @@ if [ -z "$np_build" ] || [ ! -d "$CX_ROOT/lib/wine" ]; then
 fi
 echo "runner: build $np_build ($np_display) at $CX_ROOT" >> "$log" 2>&1 || true
 
+# A CrossOver license, trial included, is only good until its expires= date. Check the signature
+# and the date on every launch, so a runner set up during a trial stops working when it ends.
+stage_step="license check"
+license_ok=""
+license_why="no CrossOver license file found"
+for prefs in "$HOME/Library/Preferences" "/Library/Preferences"; do
+  lic="$prefs/com.codeweavers.CrossOver.license"
+  [ -f "$lic" ] || continue
+  sig_ok=""
+  if [ -f "$prefs/com.codeweavers.CrossOver.sha256" ] \
+     && /usr/bin/openssl dgst -sha256 -verify "$CX_ROOT/share/crossover/data/tie.pub" \
+          -signature "$prefs/com.codeweavers.CrossOver.sha256" "$lic" >/dev/null 2>&1; then sig_ok=1
+  elif [ -f "$prefs/com.codeweavers.CrossOver.sig" ] \
+     && /usr/bin/openssl dgst -sha1 -verify "$CX_ROOT/share/crossover/data/tie.pub" \
+          -signature "$prefs/com.codeweavers.CrossOver.sig" "$lic" >/dev/null 2>&1; then sig_ok=1
+  fi
+  [ -n "$sig_ok" ] || { license_why="the license in $prefs did not verify"; continue; }
+  end=$(awk '/^\[/{s=($0=="[crossmac]")} s&&/^expires=/{sub(/^expires=/,"");gsub("/","");print;exit}' "$lic")
+  case "$end" in
+    [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9])
+      if [ "$end" -lt "$(date -u +%Y%m%d)" ]; then license_why="the license in $prefs expired on $end"; continue; fi ;;
+  esac
+  license_ok=1
+  break
+done
+# No signed license anywhere: fall back to the trial. Honor-system only, FirstRunDate sits in an
+# unsigned plist the user can edit. A license that was refused or has expired is not a trial.
+trial_days=14
+if [ -z "$license_ok" ] && [ "$license_why" = "no CrossOver license file found" ]; then
+  for prefs in "$HOME/Library/Preferences" "/Library/Preferences"; do
+    first=$(/usr/bin/plutil -extract FirstRunDate raw -o - "$prefs/com.codeweavers.CrossOver.plist" 2>/dev/null) || continue
+    first_s=$(date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$first" +%s 2>/dev/null) || continue
+    now_s=$(date -u +%s)
+    if [ "$now_s" -lt "$((first_s + trial_days * 86400))" ]; then
+      license_ok=1
+    else
+      license_why="the CrossOver trial ended"
+    fi
+    break
+  done
+fi
+if [ -z "$license_ok" ]; then
+  echo "=== license check failed: $license_why ===" >> "$log" 2>&1 || true
+  show_alert "CrossOver is not activated" "The CrossOver trial or license has expired or is missing. Open CrossOver to activate it, then launch the game again."
+  exit 1
+fi
+
 # Each CrossOver build needs its own template.
 # FEX builds need two, one for FEX/arm64 Wine and one for Rosetta/AMD64 Wine
 runner_id=""
