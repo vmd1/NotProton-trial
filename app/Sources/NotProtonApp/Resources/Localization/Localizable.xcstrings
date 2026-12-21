@@ -4383,6 +4383,34 @@
         }
       }
     },
+    "CrossOver trial is active (honor-system check)." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die CrossOver-Testversion ist aktiv (Prüfung auf Vertrauensbasis)."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La période d'essai de CrossOver est active (vérification fondée sur la confiance)."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La versione di prova di CrossOver è attiva (verifica basata sulla fiducia)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CrossOver 试用期有效（基于诚信的检查）。"
+          }
+        }
+      }
+    },
     "DLLs" : {
       "localizations" : {
         "de" : {
@@ -12061,6 +12089,34 @@
         }
       }
     },
+    "The CrossOver trial or license has expired." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die CrossOver-Testversion oder -Lizenz ist abgelaufen."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La période d'essai ou la licence CrossOver a expiré."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La versione di prova o la licenza di CrossOver è scaduta."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CrossOver 试用期或许可证已过期。"
+          }
+        }
+      }
+    },
     "The Steam client will not update itself." : {
       "localizations" : {
         "de" : {
@@ -12505,34 +12561,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "修补后的 %@ ntdll 哈希值为 %@，但构建版本 %@ 预期为 %@。未写入任何内容。"
-          }
-        }
-      }
-    },
-    "A CrossOver trial works until it ends." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Eine CrossOver-Testversion funktioniert, bis sie abläuft."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Une version d'essai de CrossOver fonctionne jusqu'à son expiration."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Una prova di CrossOver funziona finché non termina."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "A CrossOver trial works until it ends."
           }
         }
       }
