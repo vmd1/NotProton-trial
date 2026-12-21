@@ -1608,6 +1608,34 @@
         }
       }
     },
+    "A CrossOver trial works until it ends." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eine CrossOver-Testversion funktioniert, bis sie abläuft."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Une version d'essai de CrossOver fonctionne jusqu'à son expiration."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Una prova di CrossOver funziona finché non termina."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "A CrossOver trial works until it ends."
+          }
+        }
+      }
+    },
     "A Steam client update may break NotProton." : {
       "localizations" : {
         "de" : {
