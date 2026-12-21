@@ -9,12 +9,21 @@ enum WineTool: String, CaseIterable, Sendable {
     case winecfg
     case regedit
     case taskmgr
+    case joycpl
 
     var label: String {
         switch self {
         case .winecfg: String(localized: "Wine Configuration")
         case .regedit: String(localized: "Registry Editor")
         case .taskmgr: String(localized: "Task Manager")
+        case .joycpl: String(localized: "Game Controllers")
+        }
+    }
+
+    func arguments(runner: URL) -> [String] {
+        switch self {
+        case .joycpl: [runner.appending(path: "lib/wine/x86_64-windows/control.exe").path(percentEncoded: false), "joy.cpl"]
+        default: [rawValue]
         }
     }
 }
@@ -98,7 +107,8 @@ enum PrefixTools {
            arch == nil || named.tool.prefixArch == arch {
             return named
         }
-        return byArch(served)
+        // Any build of the prefix's arch can run it, see note_other_build in compat_run.sh.
+        return byArch(served) ?? byArch(tools)
     }
 
     static func resolvedTool(
@@ -188,6 +198,13 @@ enum PrefixTools {
                 detail: String(localized: "\(prefix.title) has no prefix at \(prefix.pfx.path(percentEncoded: false)).")
             )
         }
+        let registry = prefix.pfx.appending(path: "system.reg")
+        guard FileManager.default.fileExists(atPath: registry.path(percentEncoded: false)) else {
+            throw StepFailure(
+                step: step,
+                detail: String(localized: "\(prefix.title) has not been set up yet. Launch the game from Steam first.")
+            )
+        }
         return loader
     }
 
@@ -199,15 +216,23 @@ enum PrefixTools {
         )
     }
 
+    // A launch setting the prefix up or a rebuild started from Steam holds the lock in another
+    // process. Wine started now would write into a prefix that is half made or about to be replaced.
+    private static func requireUnclaimed(step: String, prefix: WinePrefix) throws {
+        guard !PrefixStore.isClaimed(prefix) else {
+            throw StepFailure(step: step, detail: String(localized: "\(prefix.title) is running. Quit the game first."))
+        }
+    }
+
     static func launch(
         _ tool: WineTool, in prefix: WinePrefix, runner: URL, flavor: CompatTool.Flavor = .fex
     ) throws {
-        let loader = try readyLoader(
-            step: String(localized: "Open \(tool.label)"), prefix: prefix, runner: runner, flavor: flavor
-        )
+        let step = String(localized: "Open \(tool.label)")
+        try requireUnclaimed(step: step, prefix: prefix)
+        let loader = try readyLoader(step: step, prefix: prefix, runner: runner, flavor: flavor)
         try Shell.detach(
             loader.path(percentEncoded: false),
-            [tool.rawValue],
+            tool.arguments(runner: runner),
             environment: environment(prefix: prefix, runner: runner, flavor: flavor)
         )
     }
@@ -227,6 +252,7 @@ enum PrefixTools {
         flavor: CompatTool.Flavor = .fex
     ) throws {
         let step = String(localized: "Run \(executable.lastPathComponent)")
+        try requireUnclaimed(step: step, prefix: prefix)
         let loader = try readyLoader(step: step, prefix: prefix, runner: runner, flavor: flavor)
         guard FileManager.default.fileExists(atPath: executable.path(percentEncoded: false)) else {
             throw StepFailure(step: step, detail: String(localized: "No file at \(executable.path(percentEncoded: false))."))
@@ -263,21 +289,25 @@ enum PrefixTools {
 
         """#
 
-    static func winetricksVerbs(_ text: String) -> [String] {
-        text.split(whereSeparator: \.isWhitespace).map(String.init)
-    }
-
-    static func winetricks(_ verbs: [String], in prefix: WinePrefix) async throws -> URL {
-        let step = String(localized: "Run Winetricks")
-        let chosen = try resolvedTool(step: step, for: prefix)
-        let script = try await PinnedDownload.obtain(
+    static func winetricksScript(
+        step: String = String(localized: "List Winetricks packages"),
+        report: @Sendable (PinnedDownload.Progress) -> Void = { _ in }
+    ) async throws -> URL {
+        try await PinnedDownload.obtain(
             file: "winetricks",
             sha256: winetricksSHA256,
             bases: [URL(string: "https://raw.githubusercontent.com/Winetricks/winetricks/\(winetricksRelease)/src")!],
             into: SupportPaths.winetricksDownloads,
             step: step,
-            from: "GitHub"
+            from: "GitHub",
+            report: report
         )
+    }
+
+    static func winetricks(_ verbs: [String], in prefix: WinePrefix) async throws -> URL {
+        let step = String(localized: "Run Winetricks")
+        let chosen = try resolvedTool(step: step, for: prefix)
+        let script = try await winetricksScript(step: step)
         return try winetricks(
             verbs, in: prefix, script: script,
             runner: SupportPaths.clonedRoot(forBuild: chosen.build), flavor: chosen.tool.flavor
@@ -290,16 +320,18 @@ enum PrefixTools {
     ) throws -> URL {
         let step = String(localized: "Run Winetricks")
         guard !verbs.isEmpty else {
-            throw StepFailure(step: step, detail: String(localized: "Enter at least one verb, like vcrun2022."))
+            throw StepFailure(step: step, detail: String(localized: "Choose at least one package."))
         }
         // Under -q annihilate wipes the prefix and its saves without asking, prefix= switches to
         // another prefix, and options like --self-update change winetricks itself.
-        if let refused = verbs.first(where: { $0 == "annihilate" || $0.hasPrefix("prefix=") || $0.hasPrefix("-") }) {
+        let damaging: Set<String> = ["annihilate", "isolate_home", "sandbox"]
+        if let refused = verbs.first(where: { damaging.contains($0) || $0.hasPrefix("prefix=") || $0.hasPrefix("-") }) {
             throw StepFailure(step: step, detail: String(localized: "NotProton does not run \(refused) with Winetricks."))
         }
-        guard !PrefixStore.isInUse(prefix) else {
+        guard let claim = PrefixStore.claim(prefix) else {
             throw StepFailure(step: step, detail: String(localized: "\(prefix.title) is running. Quit the game first."))
         }
+        defer { claim.release() }
         let loader = try readyLoader(step: step, prefix: prefix, runner: runner, flavor: flavor)
         let wrapper = script.deletingLastPathComponent().appending(path: "notproton-wine")
         do {
@@ -332,6 +364,33 @@ enum PrefixTools {
         return log
     }
 
+    static func quit(
+        _ prefix: WinePrefix, tools: [InstalledTool] = CompatToolList.installed(),
+        runners: URL = SupportPaths.runners, root: URL = PrefixStore.serverRoot,
+        lsof: String = "/usr/sbin/lsof", wait: TimeInterval = 5
+    ) -> Bool {
+        guard let dir = PrefixStore.serverDirectory(of: prefix, root: root),
+            !PrefixStore.serverProcesses(in: dir, lsof: lsof).isEmpty
+        else { return false }
+        if let tool = tool(for: prefix, among: tools, runners: runners) {
+            let runner = SupportPaths.clonedRoot(forBuild: tool.build, runners: runners)
+            let server = layout(runner: runner, flavor: tool.tool.flavor).server
+            if FileManager.default.isExecutableFile(atPath: server.path(percentEncoded: false)) {
+                _ = try? Shell.run(server.path(percentEncoded: false), ["-k"],
+                                   environment: environment(prefix: prefix, runner: runner, flavor: tool.tool.flavor))
+            }
+        }
+        let deadline = Date.now.addingTimeInterval(wait)
+        var left = PrefixStore.serverProcesses(in: dir, lsof: lsof)
+        while !left.isEmpty, Date.now < deadline {
+            Thread.sleep(forTimeInterval: 0.25)
+            left = PrefixStore.serverProcesses(in: dir, lsof: lsof)
+        }
+        for pid in left { kill(pid, SIGKILL) }
+        if !left.isEmpty { AppLog.note("quit \(prefix.appID) killed \(left.map(String.init).joined(separator: " "))") }
+        return true
+    }
+
     static func arguments(for executable: URL) -> [String]? {
         let path = executable.path(percentEncoded: false)
         switch executable.pathExtension.lowercased() {
@@ -360,6 +419,15 @@ enum PrefixTools {
         NSWorkspace.shared.open(log.url(for: prefix))
     }
 
+    static func hasWinetricksLog(for prefix: WinePrefix) -> Bool {
+        FileManager.default.fileExists(
+            atPath: prefix.root.appending(path: winetricksLogName).path(percentEncoded: false))
+    }
+
+    static func openWinetricksLog(for prefix: WinePrefix) {
+        NSWorkspace.shared.open(prefix.root.appending(path: winetricksLogName))
+    }
+
     static func reveal(at url: URL) {
         NSWorkspace.shared.selectFile(
             url.path(percentEncoded: false),
@@ -373,15 +441,18 @@ enum PrefixTools {
         }
     }
 
-    static func delete(_ prefix: WinePrefix) throws {
-        guard !PrefixStore.isInUse(prefix) else {
+    static func delete(_ prefix: WinePrefix, launchers: URL = SupportPaths.launchers) throws {
+        guard let claim = PrefixStore.claim(prefix) else {
             throw StepFailure(
                 step: String(localized: "Delete prefix"),
                 detail: String(localized: "\(prefix.title) is running. Quit the game first.")
             )
         }
+        defer { claim.release() }
         try WriteRefused.catching(prefix.root) {
             try FileManager.default.removeItem(at: prefix.root)
         }
+        try? FileManager.default.removeItem(
+            at: launchers.appending(path: prefix.appID).appending(path: "runner"))
     }
 }

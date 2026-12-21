@@ -99,6 +99,19 @@ static void set_active_process_pid(void)
     RegSetKeyValueA(HKEY_CURRENT_USER, "Software\\Valve\\Steam\\ActiveProcess", "pid", REG_DWORD, &pid, sizeof(pid));
 }
 
+/* Proton's steam helper sets both for the game. */
+static void set_platform_env(void)
+{
+    WCHAR path[MAX_PATH], *p;
+
+    SetEnvironmentVariableW(L"SteamPath", L"C:\\Program Files (x86)\\Steam");
+    *path = 0;
+    GetModuleFileNameW(NULL, path, ARRAY_SIZE(path));
+    for (p = path; *p; ++p)
+        if (*p == '\\') *p = '/';
+    SetEnvironmentVariableW(L"ValvePlatformMutex", path);
+}
+
 static void set_client_dll_paths(void)
 {
     static const char steam_dir[] = "C:\\Program Files (x86)\\Steam\\";
@@ -171,7 +184,8 @@ static bool steam_client_init(void)
 {
     create_interface_func create_interface;
 
-    steamclient_module = LoadLibraryA("steamclient64.dll");
+    steamclient_module = LoadLibraryExA("C:\\Program Files (x86)\\Steam\\steamclient64.dll", NULL,
+                                        LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!steamclient_module)
     {
         WINE_ERR("steam_client_init: no steamclient64.dll, error %u\n", GetLastError());
@@ -663,9 +677,55 @@ static bool convert_linux_vrpaths(void)
     return true;
 }
 
+/* A drive letter or UNC path: a Windows runtime, not one on the host. */
+static bool is_windows_path(const char *path)
+{
+    if (!path)
+        return false;
+    if (((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+            path[1] == ':' && (path[2] == '\\' || path[2] == '/'))
+        return true;
+    return path[0] == '\\' && path[1] == '\\';
+}
+
+/* openvr_api.dll only honours VR_OVERRIDE when the prefix has an openvrpaths.vrpath. */
+static bool use_windows_vr_override(void)
+{
+    const char *runtime = getenv("VR_OVERRIDE");
+    if (!is_windows_path(runtime))
+        return false;
+
+    SetEnvironmentVariableW(VR_PATHREG_OVERRIDE_W, NULL);
+    convert_environment_path("VR_CONFIG_PATH", VR_CONFIG_PATH_W);
+    convert_environment_path("VR_LOG_PATH", VR_LOG_PATH_W);
+
+    Json::Value root;
+    root["jsonid"] = "vrpathreg";
+    root["version"] = 1;
+    root["runtime"] = Json::Value(Json::ValueType::arrayValue);
+    root["runtime"][0] = runtime;
+
+    WCHAR windows_vrpaths[MAX_PATH];
+    if (!get_windows_vr_path(windows_vrpaths, true))
+        return false;
+
+    Json::StyledWriter writer;
+    if (!write_string_to_file(windows_vrpaths, writer.write(root)))
+    {
+        WINE_ERR("Could not write openvrpaths.vrpath for VR_OVERRIDE %s\n", runtime);
+        DeleteFileW(windows_vrpaths);
+        return true;
+    }
+    WINE_TRACE("Windows OpenVR runtime from VR_OVERRIDE: %s\n", runtime);
+    return true;
+}
+
 static void setup_vrpaths(void)
 {
     bool success = false;
+
+    if (use_windows_vr_override())
+        return;
 
     try{
         success = convert_linux_vrpaths();
@@ -1496,7 +1556,7 @@ static BOOL steam_command_handler(int argc, char *argv[])
     BOOL restart_self = FALSE;
     const char *sgi;
 
-    /* If there are command line options, only forward steam:// and options start with - */
+    /* Only steam:// links reach the Mac client. Other - options are accepted and dropped. */
     if (argc > 1 && StrStrIA(argv[1], "steam://") != argv[1] && argv[1][0] != '-')
         return FALSE;
 
@@ -1705,7 +1765,7 @@ static HANDLE find_ack_event(void)
         if (!strncmpW(di->ObjectName.Buffer, steam_ack_event, ARRAY_SIZE(steam_ack_event) - 1))
         {
             WINE_TRACE("Found event %s.\n", wine_dbgstr_w(di->ObjectName.Buffer));
-            ret = OpenEventW(SYNCHRONIZE, FALSE, di->ObjectName.Buffer);
+            ret = OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, di->ObjectName.Buffer);
             if (!ret)
                 WINE_WARN("Failed to create event, err %u.\n", GetLastError());
             break;
@@ -1808,6 +1868,7 @@ int main(int argc, char *argv[])
         CreateThread(NULL, 0, create_steam_window, NULL, 0, NULL);
 
         set_active_process_pid();
+        set_platform_env();
         set_client_dll_paths();
         set_install_paths();
 
@@ -1843,6 +1904,12 @@ int main(int argc, char *argv[])
         steam_client_shutdown();
 
         game_process = TRUE;
+    }
+    else
+    {
+        /* CEG Survey nonsense */
+        set_install_paths();
+        setup_steam_files();
     }
 
     if (argc > 1)

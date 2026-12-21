@@ -77,6 +77,29 @@ private final class Asked: @unchecked Sendable {
     }
 }
 
+private final class DelayedToolScan: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+    private let tools: [InstalledTool]
+    let entered = DispatchSemaphore(value: 0)
+    let resume = DispatchSemaphore(value: 0)
+
+    init(_ tools: [InstalledTool]) { self.tools = tools }
+
+    func list() -> [InstalledTool] {
+        let first = lock.withLock {
+            calls += 1
+            return calls == 1
+        }
+        if first {
+            entered.signal()
+            resume.wait()
+            return []
+        }
+        return tools
+    }
+}
+
 @MainActor
 @Suite("Loading prefixes")
 struct PrefixesModelTests {
@@ -102,18 +125,25 @@ struct PrefixesModelTests {
         try Data(text.utf8).write(to: url)
     }
 
-    @Test("Only a prefix recorded for a build that is no longer set up is stale")
+    @Test("Only a prefix whose arch no installed tool runs is stale")
     func flagsStalePrefixes() async throws {
-        let (dir, library) = try makeLibrary(appIDs: ["1574480", "253750", "447700"])
+        let (dir, library) = try makeLibrary(appIDs: ["1574480", "253750", "447700", "71230"])
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let compatdata = library.compatdata
         try "\(Self.tool.build)\n\(Self.tool.display)\n".write(
             to: compatdata.appending(path: "1574480/\(PrefixTools.buildRecordName)"),
             atomically: true, encoding: .utf8)
-        try "1.0.0.1\n".write(
-            to: compatdata.appending(path: "253750/\(PrefixTools.buildRecordName)"),
-            atomically: true, encoding: .utf8)
+        for (appID, machine) in [("253750", UInt16(0x8664)), ("71230", UInt16(0xAA64))] {
+            let root = compatdata.appending(path: appID)
+            try write("1.0.0.1\n", to: root.appending(path: PrefixTools.buildRecordName))
+            var bytes = [UInt8](repeating: 0, count: 0x40)
+            bytes[0x3c] = 0x40
+            bytes += [0x50, 0x45, 0x00, 0x00, UInt8(machine & 0xff), UInt8(machine >> 8)]
+            try FileManager.default.createDirectory(
+                at: root.appending(path: "pfx/drive_c/windows/system32"), withIntermediateDirectories: true)
+            try Data(bytes).write(to: root.appending(path: "pfx/drive_c/windows/system32/ntdll.dll"))
+        }
 
         let model = PrefixesModel(libraries: { [library] }, installedTools: { [Self.tool] })
         await model.load()
@@ -123,7 +153,10 @@ struct PrefixesModelTests {
         }
         #expect(model.isStale(try prefix("1574480")) == false)
         #expect(model.lastTool(try prefix("1574480")) == Self.tool.display)
-        #expect(model.isStale(try prefix("253750")) == true)
+        // Another build of the same arch updates the prefix in place.
+        #expect(model.isStale(try prefix("253750")) == false)
+        #expect(model.lastTool(try prefix("253750")) == Self.tool.display)
+        #expect(model.isStale(try prefix("71230")) == true)
         #expect(model.isStale(try prefix("447700")) == false)
         #expect(model.lastTool(try prefix("447700")) == nil)
     }
@@ -156,8 +189,8 @@ struct PrefixesModelTests {
         func shown(_ appID: String) throws -> String? {
             model.lastTool(try #require(model.prefixes.first { $0.appID == appID }))
         }
-        #expect(try shown("1574480") == "CrossOver 2026 08 21-ARM64 - FEX")
-        #expect(try shown("253750") == "CrossOver 2026 08 21-ARM64 - Rosetta")
+        #expect(try shown("1574480") == "CrossOver 2026 08 21 - ARM64")
+        #expect(try shown("253750") == "CrossOver 2026 08 21 - ARM64 - Rosetta")
     }
 
     @Test("A load lists the prefixes and measures each one")
@@ -200,6 +233,45 @@ struct PrefixesModelTests {
         // Whatever interleaving happened, the sizes must describe the listed prefixes
         // and nothing else, and nothing may still claim to be loading.
         #expect(Set(model.usage.keys) == Set(model.prefixes.map(\.id)))
+        #expect(!model.isLoading)
+    }
+
+    @Test("A superseded tool scan cannot replace the newer prefix records")
+    func supersededToolScanPublishesNothing() async throws {
+        let (oldDir, oldLibrary) = try makeLibrary(appIDs: ["1574480"])
+        defer { try? FileManager.default.removeItem(at: oldDir) }
+        let (newDir, newLibrary) = try makeLibrary(appIDs: ["4401430"])
+        defer { try? FileManager.default.removeItem(at: newDir) }
+        for (library, appID) in [(oldLibrary, "1574480"), (newLibrary, "4401430")] {
+            try write("\(Self.tool.build)\n\(Self.tool.display)\n",
+                      to: library.compatdata.appending(path: "\(appID)/\(PrefixTools.buildRecordName)"))
+        }
+        let libraries = Libraries([oldLibrary])
+        let scan = DelayedToolScan([Self.tool])
+        defer { scan.resume.signal() }
+        let model = PrefixesModel(libraries: { libraries.current }, installedTools: { scan.list() })
+        let first = Task { await model.load() }
+        let entered = await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                continuation.resume(returning: scan.entered.wait(timeout: .now() + 5) == .success)
+            }
+        }
+        try #require(entered)
+
+        libraries.current = [newLibrary]
+        await model.load()
+        let current = try #require(model.prefixes.first)
+        #expect(model.tools.map(\.build) == [Self.tool.build])
+        #expect(Set(model.currentTools.keys) == [current.id])
+
+        scan.resume.signal()
+        await first.value
+        #expect(model.prefixes.map(\.id) == [current.id])
+        #expect(model.tools.map(\.build) == [Self.tool.build])
+        #expect(Set(model.records.keys) == [current.id])
+        #expect(Set(model.currentTools.keys) == [current.id])
+        #expect(!model.isStale(current))
+        #expect(!model.isStale(WinePrefix(appID: "1574480", name: nil, library: oldLibrary, lastUsed: nil)))
         #expect(!model.isLoading)
     }
 
@@ -584,6 +656,30 @@ struct PrefixesModelTests {
         #expect(model.busy.isEmpty)
     }
 
+    // Opening the Prefixes tab loads again. That load used to end the loading state while a
+    // backup was still copying, which let Backups delete the half written copy.
+    @Test("A load that finishes during a backup leaves the model loading")
+    func loadDuringBackupStaysLoading() async throws {
+        let (dir, library) = try makeLibrary(appIDs: ["1574480"])
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let log = Recorder(holdingEachTurn: true)
+        let model = PrefixesModel(
+            libraries: { [library] }, makeBackup: { prefix in try log.enter(prefix) ?? prefix.root })
+        await model.load()
+        let targets = model.prefixes
+
+        let running = Task { await model.backUp(targets) }
+        while log.visited.isEmpty { await Task.yield() }
+
+        await model.load()
+        #expect(model.isLoading)
+
+        log.releaseTurn()
+        await running.value
+        #expect(!model.isLoading)
+    }
+
     // A rebuilt prefix has new sizes to measure and a deleted one must leave the list, so
     // both runs end by reading the libraries again rather than keeping what was read before.
     @Test("A finished rebuild reads the libraries again")
@@ -613,7 +709,7 @@ struct PrefixesModelTests {
     func deleteTakesTheWholeSelection() async throws {
         let (dir, library) = try makeLibrary(appIDs: ["1574480", "1649240", "253750"])
         defer { try? FileManager.default.removeItem(at: dir) }
-        let model = PrefixesModel(libraries: { [library] })
+        let model = PrefixesModel(libraries: { [library] }, launchers: dir.appending(path: "launchers"))
         await model.load()
 
         let doomed = model.prefixes.filter { $0.appID != "253750" }
@@ -643,7 +739,7 @@ struct PrefixesModelTests {
             }
             """, to: library.steamapps.appending(path: "appmanifest_1574480.acf"))
 
-        let model = PrefixesModel(libraries: { [library] })
+        let model = PrefixesModel(libraries: { [library] }, launchers: dir.appending(path: "launchers"))
         await model.load()
         await model.delete(model.prefixes)
 
@@ -661,7 +757,7 @@ struct PrefixesModelTests {
         let (dir, library) = try makeLibrary(appIDs: ["1574480", "253750"])
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let model = PrefixesModel(libraries: { [library] })
+        let model = PrefixesModel(libraries: { [library] }, launchers: dir.appending(path: "launchers"))
         await model.load()
         #expect(model.prefixes.count == 2)
 
@@ -679,26 +775,25 @@ struct PrefixesModelTests {
         #expect(model.busy.isEmpty)
     }
 
-    // What a live wineserver looks like: a socket directory named after the prefix's
-    // device and inode, with something holding a file open inside it for lsof to find.
+    // The prefix lock keeps this test out of Wine's real socket directory.
     private func hold(_ prefix: WinePrefix) throws -> () -> Void {
-        let dir = try #require(PrefixStore.serverDirectory(of: prefix))
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let socket = dir.appending(path: "socket")
-        try Data().write(to: socket)
-
-        let handle = try FileHandle(forReadingFrom: socket)
-        return {
-            try? handle.close()
-            try? FileManager.default.removeItem(at: dir)
+        let lock = prefix.root.appending(path: ".notproton-prefix.lock")
+        let fd = open(lock.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        try #require(fd >= 0)
+        do {
+            try #require(flock(fd, LOCK_EX | LOCK_NB) == 0)
+        } catch {
+            close(fd)
+            throw error
         }
+        return { FileLock.release(fd) }
     }
 
     @Test("Deleting nothing is not an operation")
     func deletingNothingDoesNothing() async throws {
         let (dir, library) = try makeLibrary(appIDs: ["1574480"])
         defer { try? FileManager.default.removeItem(at: dir) }
-        let model = PrefixesModel(libraries: { [library] })
+        let model = PrefixesModel(libraries: { [library] }, launchers: dir.appending(path: "launchers"))
         await model.load()
         model.outcome = "untouched"
 

@@ -16,6 +16,7 @@ enum AppVersion {
 struct StatusSnapshot: Sendable {
     var steam: SteamDeployment
     var steamRunning: Bool
+    var steamCannotUpdate = false
     var updateBlocked: Bool
     var crossOver: [CrossOverInstall]
     var crossOverLicense: [String: CrossOverLicense.Status] = [:]
@@ -25,6 +26,8 @@ struct StatusSnapshot: Sendable {
     var orphanedRunners: [String] = []
     var damagedRunners: [String] = []
     var installContent: DeploymentContent.Status = .unchecked
+    var rumbleEnabled = true
+    var inputgenEnabled = true
 
     static func capture(bundledVersion: String) -> StatusSnapshot {
         let installs = CrossOverSource.discover()
@@ -39,6 +42,7 @@ struct StatusSnapshot: Sendable {
         return StatusSnapshot(
             steam: SteamBundle.deployment(bundledVersion: bundledVersion),
             steamRunning: SteamBundle.isRunning,
+            steamCannotUpdate: SteamBundle.cannotUpdate(),
             updateBlocked: UpdateBlock.isPresent(),
             crossOver: installs,
             crossOverLicense: licenses,
@@ -47,7 +51,9 @@ struct StatusSnapshot: Sendable {
             installedRunners: installed,
             orphanedRunners: RunnerStore.orphanedClones(),
             damagedRunners: RunnerStore.damagedClones(),
-            installContent: DeploymentContent.current(version: bundledVersion)
+            installContent: DeploymentContent.current(version: bundledVersion),
+            rumbleEnabled: OffSwitch.isEnabled(marker: SupportPaths.rumbleOff),
+            inputgenEnabled: OffSwitch.isEnabled(marker: SupportPaths.inputgenOff)
         )
     }
 }
@@ -60,6 +66,7 @@ final class SystemStatus {
     var isRefreshing = false
     var activity: String?
     var outcome: String?
+    var showsSteamInputNotice = false
     private(set) var highlightedRow: String?
     @ObservationIgnored private var highlightReset: Task<Void, Never>?
     private(set) var failure: String?
@@ -313,26 +320,24 @@ final class SystemStatus {
             alert.addButton(withTitle: String(localized: "Cancel"))
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
-        let lock: DeploymentContent.InstallationLock
         do {
-            lock = try DeploymentContent.acquireInstallationLock()
+            let lock = try DeploymentContent.acquireInstallationLock()
+            defer { lock.release() }
+            if let refusal = Self.steamChoiceRefusal(picked, current: current) {
+                setFailure(refusal)
+                AppLog.note("steam choice refused: \(picked.path(percentEncoded: false))")
+                return
+            }
+
+            if same(picked, SupportPaths.Steam.defaultApp) {
+                UserDefaults.standard.removeObject(forKey: SupportPaths.Steam.appPathKey)
+            } else {
+                UserDefaults.standard.set(picked.path(percentEncoded: false), forKey: SupportPaths.Steam.appPathKey)
+            }
         } catch {
             setFailure(error)
             return
         }
-        if let refusal = Self.steamChoiceRefusal(picked, current: current) {
-            lock.release()
-            setFailure(refusal)
-            AppLog.note("steam choice refused: \(picked.path(percentEncoded: false))")
-            return
-        }
-
-        if same(picked, SupportPaths.Steam.defaultApp) {
-            UserDefaults.standard.removeObject(forKey: SupportPaths.Steam.appPathKey)
-        } else {
-            UserDefaults.standard.set(picked.path(percentEncoded: false), forKey: SupportPaths.Steam.appPathKey)
-        }
-        lock.release()
         AppLog.note("steam chosen: \(picked.path(percentEncoded: false))")
         await refresh()
     }
@@ -417,6 +422,8 @@ final class SystemStatus {
         }
 
         await perform(from: RunnerSetup.Phase.cloning.label) { progress in
+            // Cached sizes outlive a recopy of the same build
+            if case .supported(let build) = install.support { runnerSizes[build.id] = nil }
             let lock = try DeploymentContent.acquireInstallationLock()
             defer { lock.release() }
             try await requireInstallableContent()
@@ -441,7 +448,24 @@ final class SystemStatus {
         }
     }
 
+    static let steamInputNoticeTitle = String(localized: "Steam Input needs a permission!")
+    static let steamInputNotice = String(localized: """
+            Steam Input needs your help in order to function. If you use controllers, please read this!
+
+            You need to go to System Settings - Privacy & Security - System & App Protection Override and add Steam to the list. Steam Input requires this permission with or without NotProton. Prior to 27.3, this permission request was shown to the user as a system dialog when Steam requested it and was presented as being for Input Monitoring and for Accessibility. 27.3 changes that.
+
+            When NotProton is installed, previously granted permissions for Steam are reset. So…please grant this permission if you want Steam Input to work. Otherwise, you can skip this.
+            """)
+
+    private static let steamInputNoticeKey = "steamInputNoticeShown"
+    private static let steamInputNoticePendingKey = "steamInputNoticePending"
+
+    func dismissSteamInputNotice() {
+        showsSteamInputNotice = false
+    }
+
     private static let restartHint = String(localized: "Steam was stopped, so start it again.")
+    private static let permissionsHint = String(localized: "macOS did not reset Steam's permissions, so Steam Input and Remote Play may not work. Reset them in Status.")
 
     private static let toolNotActivated =
         String(localized: "The compatibility tool was not set up because CrossOver is not activated.")
@@ -471,6 +495,16 @@ final class SystemStatus {
     }
 
     func installIntoSteam() async {
+        defer {
+            let defaults = UserDefaults.standard
+            if failure == nil, defaults.bool(forKey: Self.steamInputNoticePendingKey),
+               !defaults.bool(forKey: Self.steamInputNoticeKey) {
+                defaults.set(true, forKey: Self.steamInputNoticeKey)
+                defaults.removeObject(forKey: Self.steamInputNoticePendingKey)
+                AppLog.note("steam input: permission notice shown")
+                showsSteamInputNotice = true
+            }
+        }
         await perform(from: InstallPhase.checkingPayload.label) { progress in
             let lock = try DeploymentContent.acquireInstallationLock()
             defer { lock.release() }
@@ -478,8 +512,12 @@ final class SystemStatus {
                 try SteamInstaller.run(holdingInstallationLock: true, report: { progress($0.label) })
             }.value
 
+            if result.permissionsReset {
+                UserDefaults.standard.set(true, forKey: Self.steamInputNoticePendingKey)
+            }
             var parts = [String(localized: "NotProton successfully installed.")]
             if result.stoppedClient { parts.append(Self.restartHint) }
+            if result.permissionsResetFailed { parts.append(Self.permissionsHint) }
             let install = usableCrossOver
             let state = await Task.detached(priority: .userInitiated) {
                 (runner: RunnerStore.state(),
@@ -530,6 +568,26 @@ final class SystemStatus {
         }
     }
 
+    func setRumble(_ enabled: Bool) async {
+        await perform(from: enabled ? String(localized: "Turning on rumble support")
+                                    : String(localized: "Turning off rumble support")) { _ in
+            try OffSwitch.set(enabled, marker: SupportPaths.rumbleOff)
+            return enabled
+                ? String(localized: "Rumble support is on.")
+                : String(localized: "Rumble support is off.")
+        }
+    }
+
+    func setInputgen(_ enabled: Bool) async {
+        await perform(from: enabled ? String(localized: "Turning on support for multiple simultaneous controllers")
+                                    : String(localized: "Turning off support for multiple simultaneous controllers")) { _ in
+            try OffSwitch.set(enabled, marker: SupportPaths.inputgenOff)
+            return enabled
+                ? String(localized: "Support for multiple simultaneous controllers is on.")
+                : String(localized: "Support for multiple simultaneous controllers is off.")
+        }
+    }
+
     func repairSteam() async {
         await perform(from: RepairPhase.checking.label) { progress in
             let lock = try DeploymentContent.acquireInstallationLock()
@@ -538,33 +596,36 @@ final class SystemStatus {
 
             var parts = [String(localized: "Steam restored to its original state.")]
             if result.stoppedClient { parts.append(Self.restartHint) }
+            if result.permissionsResetFailed { parts.append(Self.permissionsHint) }
             return parts.joined(separator: " ")
         }
     }
 
-    func resetControllerPermission() async {
-        await perform(from: String(localized: "Resetting Steam's controller permission")) { _ in
-            let failed = SteamInstaller.failedInputAccessResets()
-            guard failed.isEmpty else {
+    func resetSteamPermissions() async {
+        await perform(from: String(localized: "Resetting Steam's permissions")) { _ in
+            guard SteamBundle.resetPermissions() else {
                 throw StepFailure(
-                    step: String(localized: "Reset controller permission"),
-                    detail: String(localized: "macOS did not reset \(failed.joined(separator: ", ")) for Steam.")
+                    step: String(localized: "Reset Steam's permissions"),
+                    detail: String(localized: "macOS did not reset Steam's permissions.")
                 )
             }
             return SteamBundle.isRunning
-                ? String(localized: "Controller permission reset. Restart Steam so macOS asks again.")
-                : String(localized: "Controller permission reset. macOS asks again when Steam starts.")
+                ? String(localized: "Steam's permissions were reset. Restart Steam so macOS asks again.")
+                : String(localized: "Steam's permissions were reset. Steam asks for them again when it needs them.")
         }
     }
 
     func removeEverything() async {
         await perform(from: UninstallPhase.stoppingClient.label) { progress in
             let result = try await Uninstall.run { progress($0.label) }
+            UserDefaults.standard.removeObject(forKey: Self.steamInputNoticeKey)
+            UserDefaults.standard.removeObject(forKey: Self.steamInputNoticePendingKey)
 
             if let partial = result.partialRemoval { return partial }
-            return result.steamNeedsRedownload
+            let removed = result.steamNeedsRedownload
                 ? String(localized: "NotProton has been removed. Steam could not be restored. Reinstall Steam from steampowered.com before using it again.")
                 : String(localized: "NotProton has been removed.")
+            return result.permissionsResetFailed ? [removed, Self.permissionsHint].joined(separator: " ") : removed
         }
     }
 
@@ -588,16 +649,22 @@ final class SystemStatus {
 
     func refreshRunnerStorage(
         runners: URL = SupportPaths.runners, libraries: [SteamLibrary] = PrefixStore.libraries(),
-        cleanTemplates: Bool = true
+        cleanTemplates: Bool = true,
+        acquireInstallationLock: @escaping @Sendable () throws -> DeploymentContent.InstallationLock = {
+            try DeploymentContent.acquireInstallationLock()
+        }
     ) async {
         let known = runnerSizes
         let measured = await Task.detached(priority: .utility) {
-            if cleanTemplates, let lock = try? DeploymentContent.acquireInstallationLock() {
+            let failures: [StepFailure]
+            if cleanTemplates, let lock = try? acquireInstallationLock() {
+                defer { lock.release() }
                 RunnerInstaller.removeLeftoverRemovals(runners: runners)
-                lock.release()
+                failures = RunnerInstaller.removeStalePrefixTemplates(
+                    runners: runners, libraries: libraries, reportBusy: false)
+            } else {
+                failures = []
             }
-            let failures = cleanTemplates
-                ? RunnerInstaller.removeStalePrefixTemplates(runners: runners, libraries: libraries, reportBusy: false) : []
             var sizes: [String: Int64] = [:]
             var templates: [String: [CompatTool.Flavor: Int64]] = [:]
             let bridgeCopies = libraries.reduce(Int64(0)) { total, library in

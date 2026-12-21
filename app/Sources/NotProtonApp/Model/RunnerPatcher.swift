@@ -13,8 +13,13 @@ enum RunnerPatcher {
         (arch: "x86_64-windows", name: "lsteamclient.dll"),
     ]
 
-    static func builtins(in root: URL) -> [(arch: String, name: String)] {
-        windowsBuiltins + unixArches(in: root).map { (arch: $0, name: "lsteamclient.so") }
+    static func builtins(in root: URL) -> [(arch: String, name: String, source: String)] {
+        var all = windowsBuiltins.map { (arch: $0.arch, name: $0.name, source: "\($0.arch)/\($0.name)") }
+        let arches = unixArches(in: root)
+        if arches.contains("aarch64-unix") {
+            all.append((arch: "aarch64-windows", name: "lsteamclient.dll", source: "x86_64-windows/lsteamclient.dll"))
+        }
+        return all + arches.map { (arch: $0, name: "lsteamclient.so", source: "\($0)/lsteamclient.so") }
     }
 
     static func unixArches(in root: URL) -> [String] {
@@ -70,8 +75,7 @@ enum RunnerPatcher {
                 continue
             }
 
-            let staged = Digest.sha256IfPresent(
-                bridge.appending(path: "\(builtin.arch)/\(builtin.name)"))
+            let staged = Digest.sha256IfPresent(bridge.appending(path: builtin.source))
             if let staged, staged != installed {
                 wrong.append(String(localized: "\(builtin.arch)/\(builtin.name) is out of date"))
             }
@@ -122,7 +126,7 @@ enum RunnerPatcher {
         var installed: [String] = []
 
         for builtin in builtins(in: root) {
-            let source = bridge.appending(path: "\(builtin.arch)/\(builtin.name)")
+            let source = bridge.appending(path: builtin.source)
             guard FileManager.default.fileExists(atPath: source.path(percentEncoded: false)) else {
                 throw StepFailure(
                     step: step,
@@ -190,7 +194,7 @@ enum RunnerPatcher {
 
     private static func entitlements(of loader: URL) -> String? {
         guard let result = try? Shell.run(
-            "/usr/bin/codesign", ["-d", "--entitlements", ":-", loader.path(percentEncoded: false)]
+            "/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", loader.path(percentEncoded: false)]
         ), result.status == 0 else { return nil }
         return result.stdout
     }
@@ -250,15 +254,21 @@ enum RunnerPatcher {
         return result.status == 0
     }
 
-    private static func keepClean(_ file: URL) throws {
+    static func keepClean(_ file: URL, cp: String = "/bin/cp") throws {
         let backup = Clean.copy(of: file)
         guard backup == file else { return }
 
         let destination = file.appendingPathExtension(Clean.backupSuffix)
-        let result = try Shell.run("/bin/cp", [
-            "-p", file.path(percentEncoded: false), destination.path(percentEncoded: false),
+        let staging = file.deletingLastPathComponent()
+            .appending(path: ".\(destination.lastPathComponent).new")
+        try? FileManager.default.removeItem(at: staging)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        let result = try Shell.run(cp, [
+            "-p", file.path(percentEncoded: false), staging.path(percentEncoded: false),
         ])
-        guard result.status == 0 else {
+        guard result.status == 0,
+            rename(staging.path(percentEncoded: false), destination.path(percentEncoded: false)) == 0
+        else {
             throw StepFailure(
                 step: step,
                 detail: String(localized: "Keeping the shipped \(file.lastPathComponent) failed. ")

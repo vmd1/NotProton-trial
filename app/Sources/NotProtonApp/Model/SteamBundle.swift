@@ -25,9 +25,55 @@ enum SteamBundle {
         FileManager.default.fileExists(atPath: SupportPaths.Steam.app.path(percentEncoded: false))
     }
 
+    static let cannotUpdateHint = String(localized: "Steam can't update itself because this account isn't an administrator. From an administrator account, run Steam and let it update. Then install NotProton again here.")
+
+    // The version of Steam.app distributed as the official download of Steam is Intel/Rosetta only and is intended to update the user to latest. The updater cannot work if it cannot write to /Applications
+    static func cannotUpdate(_ app: URL = SupportPaths.Steam.app) -> Bool {
+        guard let types = MachOBuild.cpuTypes(of: app.appending(path: "Contents/MacOS/steam_osx")),
+            !types.contains(MachOBuild.arm64) else { return false }
+        return !FileManager.default.isWritableFile(atPath: app.deletingLastPathComponent().path(percentEncoded: false))
+    }
+
     static var isRunning: Bool {
 
         Shell.processIsRunning(named: "steam_osx")
+    }
+
+    static let permissions = [
+        "Accessibility",  // Steam Input Virtual Controllers (IOHIDUserDeviceCreateWithProperties)
+        "PostEvent",      // CGEventPost in steamclient and steamui
+        "ListenEvent",    // IOHIDManager in libSDL3
+        "ScreenCapture",  // CGDisplayStream and ScreenCaptureKit in steamui
+        "Microphone",     // NSMicrophoneUsageDescription in Steam's Info.plist
+    ]
+
+    // macOS doesn't clear an approval when Steam is re-signed and the old one silently stops working.
+    @discardableResult
+    static func resetPermissions(bundle: String = SteamRepair.valveIdentifier) -> Bool {
+        guard !bundle.isEmpty else { return false }
+        let failed = permissions.filter { service in
+            let result = try? Shell.run("/usr/bin/tccutil", ["reset", service, bundle])
+            guard result?.succeeded == true else {
+                AppLog.note("tccutil could not reset \(service) for Steam: \(result?.stderr ?? "did not run")")
+                return true
+            }
+            return false
+        }
+        return failed.isEmpty
+    }
+
+    static func cdhash(of app: URL) -> String? {
+        guard let result = try? Shell.run("/usr/bin/codesign", ["-dvvv", app.path(percentEncoded: false)]) else { return nil }
+        return (result.stdout + result.stderr).split(separator: "\n")
+            .first { $0.hasPrefix("CDHash=") }
+            .map { String($0.dropFirst("CDHash=".count)) }
+    }
+
+    static func resettingPermissions<T>(of app: URL, reset: () -> Bool, failed: inout Bool,
+                                        _ body: () throws -> T) rethrows -> T {
+        let prior = cdhash(of: app)
+        defer { if cdhash(of: app) != prior, !reset() { failed = true } }
+        return try body()
     }
 
     static func deployment(
@@ -44,7 +90,11 @@ enum SteamBundle {
         let deployedDylib = SupportPaths.Steam.deployedDylib(inBundle: app)
             .path(percentEncoded: false)
         let components = insert.split(separator: ":").map(String.init)
-        guard components.contains(deployedDylib) else { return .foreign(insert: insert) }
+        guard components.contains(deployedDylib) else {
+            // Our dylib at another path means Steam.app moved after install. Installing again rewrites it.
+            let others = components.filter { URL(filePath: $0).lastPathComponent != SupportPaths.dylibName }
+            return others.isEmpty ? .notInstalled : .foreign(insert: insert)
+        }
 
         guard files.fileExists(atPath: deployedDylib) else { return .notInstalled }
 

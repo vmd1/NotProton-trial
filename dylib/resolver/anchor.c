@@ -103,6 +103,7 @@ static uintptr_t cstring_va(const struct mach_header_64 *mh, intptr_t slide,
             if (region[off] != needle[0]) continue;
             if (memcmp(region + off, needle, needle_len) != 0) continue;
             if (region[off + needle_len] != '\0') continue;
+            if (off && region[off - 1] != '\0') continue;
             if (result) return 0;       // more than one hit, give up
             result = seg_base + off;
             off += needle_len;          // skip past this match
@@ -192,13 +193,16 @@ static uintptr_t sole_caller(const struct mach_header_64 *mh, intptr_t slide,
     size_t words = text_sz / 4;
     const uint32_t *code = (const uint32_t *)text;
     uintptr_t found = 0;
+    // The first hop starts from the string load, which can sit mid-function
+    uintptr_t home = tail ? containing_fn(mh, slide, text, text_sz, callee) : 0;
+    if (!home) home = callee;
     for (size_t i = 0; i < words; i++) {
         uintptr_t pc = text + i * 4;
         uintptr_t t = tail ? b_target(pc, code[i]) : bl_target(pc, code[i]);
         if (t != callee) continue;
         // B also encodes intra-function jumps, so a loop back to a function's own
         // entry would otherwise make that function its own tail caller.
-        if (tail && containing_fn(mh, slide, text, text_sz, pc) == callee) continue;
+        if (tail && containing_fn(mh, slide, text, text_sz, pc) == home) continue;
         if (found) return 0;            // more than one caller
         found = pc;
     }
@@ -508,6 +512,24 @@ uintptr_t np_locate_anchor(const struct mach_header_64 *mh, intptr_t slide,
     if (anchor->kind == NP_MATCH_CALLS)
         return sole_fn_by_calls(mh, slide, text_base, text_size, anchor);
 
+    if (anchor->kind == NP_MATCH_RTTI_SLOT) {
+        if (anchor->slot < 0) return 0;
+        uintptr_t vptr = np_rtti_vptr(mh, slide, text_base, text_size, anchor->str);
+        if (!vptr) return 0;
+
+        uintptr_t slot = vptr + (uintptr_t)anchor->slot * sizeof(uintptr_t);
+        uintptr_t sect_base = 0;
+        size_t    sect_size = 0;
+        if (np_get_section_containing(mh, slide, slot, &sect_base, &sect_size) != 0)
+            return 0;
+        if (sect_size < sizeof(uintptr_t)) return 0;
+        if (slot - sect_base > sect_size - sizeof(uintptr_t)) return 0;
+
+        uintptr_t fn = *(const uintptr_t *)slot;
+        if (fn < text_base || fn > text_base + text_size - sizeof(uint32_t)) return 0;
+        return np_looks_like_prologue(fn) ? fn : 0;
+    }
+
     // Both STRING and INSN_AFTER_STRING start with a string xref.
     uintptr_t str = cstring_va(mh, slide, anchor->str);
     if (!str) return 0;
@@ -536,7 +558,10 @@ uintptr_t np_locate_anchor(const struct mach_header_64 *mh, intptr_t slide,
         uint32_t opcode = anchor->insn      ? anchor->insn      : DEFAULT_INSN;
         uint32_t opmask = anchor->insn_mask ? anchor->insn_mask : DEFAULT_INSN_MASK;
         int n = anchor->nth > 0 ? anchor->nth : 1;
-        return scan_for_insn(text_base, text_size, ref, opcode, opmask, n);
+        uintptr_t fn = containing_fn(mh, slide, text_base, text_size, ref);
+        if (!fn) return 0;
+        uintptr_t end = body_end(mh, slide, fn, text_base, text_size);
+        return end > ref ? scan_for_insn(ref, end - ref, ref, opcode, opmask, n) : 0;
     }
 
     if (anchor->kind != NP_MATCH_STRING &&
@@ -565,8 +590,11 @@ uintptr_t np_locate_anchor(const struct mach_header_64 *mh, intptr_t slide,
 }
 
 // RTTI pass: mangled type name to typeinfo to vtable
-static uintptr_t type_name_va(const struct mach_header_64 *mh, intptr_t slide,
-                              const char *name) {
+#define RTTI_NAMES_MAX 64
+
+// Names in __TEXT,__const don't always have a NUL before them
+static int type_name_vas(const struct mach_header_64 *mh, intptr_t slide,
+                         const char *name, uintptr_t *out) {
     uintptr_t base;
     size_t size;
     if (np_find_segment(mh, slide, "__TEXT", &base, &size) != 0) return 0;
@@ -575,17 +603,16 @@ static uintptr_t type_name_va(const struct mach_header_64 *mh, intptr_t slide,
     if (size <= len + 1) return 0;
 
     const char *region = (const char *)base;
-    uintptr_t found = 0;
-    for (size_t off = 1; off + len < size; off++) {
+    int n = 0;
+    for (size_t off = 0; off + len < size; off++) {
         if (region[off] != name[0]) continue;
-        if (region[off - 1] != '\0') continue;
         if (memcmp(region + off, name, len) != 0) continue;
         if (region[off + len] != '\0') continue;
-        if (found) return 0;            // more than one hit, give up
-        found = base + off;
+        if (n == RTTI_NAMES_MAX) return -1;
+        out[n++] = base + off;
         off += len;
     }
-    return found;
+    return n;
 }
 
 // Subclass typeinfos point at their base, so referrers are not unique: a vtable
@@ -619,14 +646,27 @@ static uintptr_t vptr_from_typeinfo(const struct mach_header_64 *mh, intptr_t sl
     return found;
 }
 
+static int is_name_va(const uintptr_t *names, int count, uintptr_t v) {
+    if (v < names[0] || v > names[count - 1]) return 0;
+    int lo = 0, hi = count - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (names[mid] == v) return 1;
+        if (names[mid] < v) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return 0;
+}
+
 uintptr_t np_rtti_vptr(const struct mach_header_64 *mh, intptr_t slide,
                        uintptr_t text_base, size_t text_size,
                        const char *type_name) {
     if (!mh || !type_name || !*type_name || !text_base || !text_size) return 0;
 
-    uintptr_t name = type_name_va(mh, slide, type_name);
-    if (!name) {
-        NP_WARN("rtti: no unique type name '%s'", type_name);
+    uintptr_t names[RTTI_NAMES_MAX];
+    int count = type_name_vas(mh, slide, type_name, names);
+    if (count <= 0) {
+        NP_WARN("rtti: %s type name '%s'", count ? "too many copies of the" : "no", type_name);
         return 0;
     }
 
@@ -641,7 +681,9 @@ uintptr_t np_rtti_vptr(const struct mach_header_64 *mh, intptr_t slide,
         const uintptr_t *p = (const uintptr_t *)base;
         size_t n = size / sizeof(uintptr_t);
         for (size_t i = 1; i < n; i++) {
-            if (p[i] != name) continue;
+            // Bit 63 is Apple's non-unique RTTI flag
+            if (!is_name_va(names, count, p[i] & ~((uintptr_t)1 << 63))) continue;
+            if (!p[i - 1]) continue;
             // The name sits at typeinfo+8, so the object starts a slot earlier.
             uintptr_t vptr = vptr_from_typeinfo(mh, slide, text_base, text_size,
                                                 base + (i - 1) * sizeof(uintptr_t));
