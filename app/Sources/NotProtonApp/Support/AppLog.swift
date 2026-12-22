@@ -12,22 +12,26 @@ enum AppLog {
 
     private nonisolated(unsafe) static var isOn = false
 
+    nonisolated(unsafe) static var echo: FileHandle?
+
     static func start() {
         queue.async {
             isOn = true
+            try? FileManager.default.createDirectory(at: SupportPaths.support, withIntermediateDirectories: true)
             append("--- NotProton \(AppVersion.bundled) started ---\n")
         }
     }
 
     static func note(_ message: String) {
         let line = "\(Date().ISO8601Format()) \(message)\n"
+        try? echo?.write(contentsOf: Data(line.utf8))
         queue.async { append(line) }
     }
 
     static func note(_ snapshot: StatusSnapshot) {
         var lines = [
             "state steam=\(describe(snapshot.steam))",
-            "state steamRunning=\(snapshot.steamRunning) updatesBlocked=\(snapshot.updateBlocked)",
+            "state steamRunning=\(snapshot.steamRunning) updatesBlocked=\(snapshot.updateBlocked) rumble=\(snapshot.rumbleEnabled) inputgen=\(snapshot.inputgenEnabled)",
             "state runner=\(describe(snapshot.runner))",
             "state installContent=\(snapshot.installContent)",
         ]
@@ -48,8 +52,10 @@ enum AppLog {
         lines.append(
             "state payload staged=\(payload.present)/\(payload.expected) "
                 + "overlayShim=\(payload.overlayShimPresent) "
+                + "pluginHost=\(payload.pluginHostPresent) "
                 + "iconmaker=\(payload.iconmakerPresent) "
                 + "appinfo=\(payload.appinfoPresent) "
+                + "ownlaunch=\(payload.ownlaunchPresent) "
                 + "signatures=\(payload.signatureDatabase ?? "none") "
                 + "legacycompat=\(payload.legacyCompatPresent)/\(payload.legacyCompatExpected)"
         )
@@ -93,7 +99,7 @@ enum AppLog {
     private static func append(_ line: String) {
         guard isOn else { return }
         let fm = FileManager.default
-        try? fm.createDirectory(at: SupportPaths.support, withIntermediateDirectories: true)
+        guard fm.fileExists(atPath: SupportPaths.support.path(percentEncoded: false)) else { return }
 
         let path = file.path(percentEncoded: false)
         if let size = (try? fm.attributesOfItem(atPath: path))?[.size] as? Int, size > sizeLimit {

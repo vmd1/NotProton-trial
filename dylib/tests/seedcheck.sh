@@ -14,11 +14,14 @@ cut_block() {
 }
 functions=$(cut_block '^merge_user_dir\(\) \{' '^import_prefix_settings\(\) \{' "")
 functions="$functions
-$(cut_block '^runner_id=""' '^if \[ -n ".STEAM_COMPAT_DATA_PATH" \]; then' "")"
+$(cut_block '^runner_id=""' '^if \[ ".verb" = prepare-template \]; then' "")"
 functions="$functions
 $(cut_block '^without_lock_fds\(\) \{' '^\}' 1)"
+functions="$functions
+$(cut_block '^refuse_unseeded_prefix\(\) \{' '^\}' 1)"
 np_build=fixture
-export np_build CX_ROOT CX_HOME wine_unix np_tool_dir WINELOADER WINESERVER
+np_variant_key=""
+export np_variant_key np_build CX_ROOT CX_HOME wine_unix np_tool_dir WINELOADER WINESERVER
 export STEAM_COMPAT_DATA_PATH WINEPREFIX template_dir log seed_scratch seed_building
 CX_ROOT="$work/runner"
 CX_HOME="$work/home"
@@ -29,6 +32,7 @@ cp "$SRC" "$np_tool_dir/run"
 printf inf > "$CX_ROOT/share/wine/wine.inf"
 WINELOADER=/usr/bin/false
 WINESERVER=/usr/bin/false
+prepare=$(cut_block '^if \[ ".verb" = prepare-template \]; then' '^fi$' 1)
 eval "$functions"
 fails=0
 check() {
@@ -190,6 +194,167 @@ printf original > "$WINEPREFIX/drive_c/users/steamuser/Documents/Game/save"
 check test "$(cat "$WINEPREFIX/drive_c/users/steamuser/Documents/Game/save")" = original
 check test ! -e "$WINEPREFIX/system.reg"
 
+template_devices() {
+  mkdir -p "$template_dir/pfx/dosdevices"
+  ln -s ../drive_c "$template_dir/pfx/dosdevices/c:"
+  ln -s / "$template_dir/pfx/dosdevices/z:"
+}
+
+fixture
+template_devices
+mkdir -p "$WINEPREFIX/drive_c/users/steamuser/Documents/Game"
+printf original > "$WINEPREFIX/drive_c/users/steamuser/Documents/Game/save"
+(
+  eval 'ln() { [ "$1" != -h ] || return 1; command ln "$@"; }'
+  copy_template_into_prefix
+)
+check test -f "$WINEPREFIX/system.reg"
+check test -f "$WINEPREFIX/drive_c/windows/ntdll.dll"
+check test "$(readlink "$WINEPREFIX/dosdevices/c:")" = ../drive_c
+check test "$(cat "$WINEPREFIX/drive_c/users/steamuser/Documents/Game/save")" = original
+check test ! -e "$WINEPREFIX/.notproton-seeded"
+check test "$(echo "$STEAM_COMPAT_DATA_PATH"/pfx.seeding.*)" = "$STEAM_COMPAT_DATA_PATH/pfx.seeding.*"
+check test "$(cat "$template_dir/pfx/system.reg")" = reg
+
+fixture
+template_devices
+mkdir -p "$WINEPREFIX/drive_c/users/steamuser/Documents/Game"
+printf original > "$WINEPREFIX/drive_c/users/steamuser/Documents/Game/save"
+(
+  eval 'ln() { [ "$1" != -h ] || return 1; command ln "$@"; }'
+  eval 'mv() { return 1; }'
+  copy_template_into_prefix
+)
+check test ! -e "$WINEPREFIX/dosdevices"
+check test ! -e "$WINEPREFIX/drive_c/windows"
+check test ! -e "$WINEPREFIX/system.reg"
+check test "$(cat "$WINEPREFIX/drive_c/users/steamuser/Documents/Game/save")" = original
+check prefix_is_bare
+
+fixture
+template_devices
+mkdir -p "$WINEPREFIX/drive_c/users/steamuser/Documents/Game"
+printf original > "$WINEPREFIX/drive_c/users/steamuser/Documents/Game/save"
+env functions="$functions" /bin/sh -c "
+  eval \"\$functions\"
+  mv() { kill -KILL \"\$\$\"; }
+  ln() { [ \"\$1\" != -h ] || return 1; command ln \"\$@\"; }
+  copy_template_into_prefix
+" || true
+check test -d "$WINEPREFIX/dosdevices"
+sweep_dead_seeds "$STEAM_COMPAT_DATA_PATH"/pfx.seeding.*
+check test ! -e "$WINEPREFIX/dosdevices"
+check test "$(cat "$WINEPREFIX/drive_c/users/steamuser/Documents/Game/save")" = original
+check prefix_is_bare
+
+for at in user.reg ntdll.dll; do
+  fixture
+  template_devices
+  mkdir -p "$WINEPREFIX/drive_c/users/steamuser/Documents/Game"
+  printf original > "$WINEPREFIX/drive_c/users/steamuser/Documents/Game/save"
+  # shellcheck disable=SC2016 # the child shell expands its own variables
+  env functions="$functions" at="$at" /bin/sh -c '
+    eval "$functions"
+    trap "abandon_seed 143" TERM
+    ln() {
+      case "$*" in *"$at"*) kill -TERM "$$"; /bin/sh -c "kill -TERM \$PPID"; sleep 1 ;; esac
+      command ln "$@"
+    }
+    copy_template_into_prefix
+  ' 2>/dev/null || true
+  check test ! -e "$WINEPREFIX/dosdevices"
+  check test ! -e "$WINEPREFIX/user.reg"
+  check test "$(echo "$STEAM_COMPAT_DATA_PATH"/pfx.seeding.*)" = "$STEAM_COMPAT_DATA_PATH/pfx.seeding.*"
+  check test "$(cat "$WINEPREFIX/drive_c/users/steamuser/Documents/Game/save")" = original
+  check prefix_is_bare
+done
+
+fixture
+template_devices
+# shellcheck disable=SC2016 # the child shell expands its own variables
+env functions="$functions" /bin/sh -c '
+  eval "$functions"
+  ln() { case "$*" in *ntdll.dll*) kill -KILL "$$" ;; esac; command ln "$@"; }
+  copy_template_into_prefix
+' 2>/dev/null || true
+printf wine > "$WINEPREFIX/drive_c/windows/ntdll.dll"
+printf wine > "$WINEPREFIX/system.reg"
+sweep_dead_seeds "$STEAM_COMPAT_DATA_PATH"/pfx.seeding.*
+check test "$(cat "$WINEPREFIX/drive_c/windows/ntdll.dll")" = wine
+check test -f "$WINEPREFIX/user.reg"
+check test "$(readlink "$WINEPREFIX/dosdevices/c:")" = ../drive_c
+check test "$(echo "$STEAM_COMPAT_DATA_PATH"/pfx.seeding.*)" = "$STEAM_COMPAT_DATA_PATH/pfx.seeding.*"
+
+# shellcheck disable=SC2329
+running_name() { printf '%s' "$1"; }
+# shellcheck disable=SC2329
+tool_name() { printf '%s' "$1"; }
+prompted() (
+  # shellcheck disable=SC2329
+  rebuild_prefix() { echo asked; }
+  refuse_unseeded_prefix
+)
+
+fixture
+mkdir -p "$WINEPREFIX/dosdevices" "$WINEPREFIX/drive_c/windows/system32" "$WINEPREFIX/drive_c/windows/Fonts"
+ln -s /library "$WINEPREFIX/dosdevices/s:"
+printf xattr > "$WINEPREFIX/dosdevices/._s:"
+printf font > "$WINEPREFIX/drive_c/windows/Fonts/arial.ttf"
+printf half > "$WINEPREFIX/system.reg"
+check test "$(prompted)" = asked
+
+fixture
+mkdir -p "$WINEPREFIX/dosdevices" "$WINEPREFIX/drive_c"
+check test "$(prompted)" = asked
+
+fixture
+mkdir -p "$WINEPREFIX/dosdevices" "$WINEPREFIX/drive_c/windows/system32"
+ln -s ../drive_c "$WINEPREFIX/dosdevices/c:"
+check test -z "$(prompted)"
+
+fixture
+mkdir -p "$WINEPREFIX/dosdevices" "$WINEPREFIX/drive_c/windows/system32"
+printf dll > "$WINEPREFIX/drive_c/windows/system32/ntdll.dll"
+check test -z "$(prompted)"
+
+fixture
+mkdir -p "$WINEPREFIX/drive_c/users/steamuser"
+check test -z "$(prompted)"
+
+fixture
+mkdir -p "$WINEPREFIX/drive_c/users/steamuser/Documents"
+printf xattr > "$WINEPREFIX/._drive_c"
+printf xattr > "$WINEPREFIX/drive_c/users/._steamuser"
+check prefix_is_bare
+printf real > "$WINEPREFIX/drive_c/stray"
+check test "$(prefix_is_bare && echo bare || echo not)" = not
+
+
+exfat_image="$work/exfat.dmg"
+exfat_mount="$work/exfat"
+if mkdir "$exfat_mount" && hdiutil create -quiet -size 16m -fs ExFAT -volname npseed "$exfat_image" 2>/dev/null \
+  && hdiutil attach -quiet -nobrowse -mountpoint "$exfat_mount" "$exfat_image" 2>/dev/null; then
+  trap 'hdiutil detach -quiet -force "$exfat_mount" 2>/dev/null || true; chmod -R u+rwX "$work"; rm -rf "$work"' EXIT
+  real_work=$work
+  work=$exfat_mount
+  fixture
+  work=$real_work
+  template_devices
+  find "$template_dir/pfx" -exec xattr -sw com.notproton.seedcheck x {} \;
+  mkdir -p "$WINEPREFIX/drive_c/users/steamuser/Documents/Game"
+  printf original > "$WINEPREFIX/drive_c/users/steamuser/Documents/Game/save"
+  xattr -w com.notproton.seedcheck x "$WINEPREFIX/drive_c/users/steamuser"
+  copy_template_into_prefix
+  check test ! -d "$STEAM_COMPAT_DATA_PATH/pfx.seeding.$$"
+  check test -f "$WINEPREFIX/system.reg"
+  check test -f "$WINEPREFIX/drive_c/windows/ntdll.dll"
+  check test "$(readlink "$WINEPREFIX/dosdevices/c:")" = ../drive_c
+  check test "$(cat "$WINEPREFIX/drive_c/users/steamuser/Documents/Game/save")" = original
+  hdiutil detach -quiet "$exfat_mount" || true
+else
+  echo "  skip exFAT image: hdiutil could not make one"
+fi
+
 fixture
 mkdir -p "$WINEPREFIX/dosdevices"
 ln -s ../drive_c "$WINEPREFIX/dosdevices/c:"
@@ -260,16 +425,40 @@ exec 8>&-
 check test "$(probe_lock)" = unlocked
 kill "$(cat "$case_root/held.pid")" 2>/dev/null || true
 
+recover() {
+  recovery_status=0
+  env functions="$functions" /bin/sh -ec "
+    eval \"\$functions\"
+    show_alert() { :; }
+    prepare_prefix_directory
+    : > \"\$STEAM_COMPAT_DATA_PATH/continued\"
+  " || recovery_status=$?
+}
+
 fixture
 mkdir -p "$STEAM_COMPAT_DATA_PATH/pfx.replaced.123"
 printf save > "$STEAM_COMPAT_DATA_PATH/pfx.replaced.123/save"
-recovery_status=0
-env functions="$functions" /bin/sh -ec "
-  eval \"\$functions\"
-  show_alert() { :; }
-  prepare_prefix_directory
-  : > \"\$STEAM_COMPAT_DATA_PATH/continued\"
-" || recovery_status=$?
+recover
+check test "$recovery_status" -eq 0
+check test -f "$STEAM_COMPAT_DATA_PATH/continued"
+check test -f "$WINEPREFIX/save"
+check test ! -e "$STEAM_COMPAT_DATA_PATH/pfx.replaced.123"
+
+fixture
+mkdir -p "$STEAM_COMPAT_DATA_PATH/pfx.replaced.123"
+printf save > "$STEAM_COMPAT_DATA_PATH/pfx.replaced.123/save"
+printf reg > "$WINEPREFIX/user.reg"
+recover
+check test "$recovery_status" -eq 0
+check test -f "$WINEPREFIX/user.reg"
+check test -f "$(echo "$STEAM_COMPAT_DATA_PATH"/pfx.previous-*/save)"
+check test ! -e "$STEAM_COMPAT_DATA_PATH/pfx.replaced.123"
+
+fixture
+mkdir -p "$STEAM_COMPAT_DATA_PATH/pfx.replaced.123"
+printf save > "$STEAM_COMPAT_DATA_PATH/pfx.replaced.123/save"
+printf half > "$WINEPREFIX/half"
+recover
 check test "$recovery_status" -eq 1
 check test ! -e "$STEAM_COMPAT_DATA_PATH/continued"
 check test -f "$STEAM_COMPAT_DATA_PATH/pfx.replaced.123/save"
@@ -404,6 +593,36 @@ chmod 700 "$template_dir"
 check test "$cache_status" -eq 0
 check test ! -e "$WINEPREFIX/system.reg"
 check test "$(cat "$template_dir/ready")" = stale
+
+prepare_template() {
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  env functions="$functions" prepare="$prepare" verb=prepare-template /bin/sh -c '
+    eval "$functions"
+    eval "$fake_initializer"
+    eval "$prepare"
+  '
+}
+
+fixture
+out=$(prepare_template) || out="failed $?"
+slot=crossover-fixture-x86_64-unix
+check test "$out" = "template $slot $(/usr/bin/shasum -a 256 < "$case_root/notproton-template/$slot/ready" | cut -d' ' -f1)"
+check test ! -e "$WINEPREFIX/system.reg"
+check /usr/bin/lockf -s -t 0 "$case_root/.notproton-template.lock" true
+check test "$(prepare_template)" = "$out"
+
+fixture
+mkfifo "$case_root/held" "$case_root/done"
+# shellcheck disable=SC2016 # expanded by the inner shell
+/usr/bin/lockf -s "$case_root/.notproton-template.lock" sh -c 'echo held > "$1"; read -r _ < "$2"' sh \
+  "$case_root/held" "$case_root/done" &
+holder=$!
+read -r _ < "$case_root/held"
+out=$(prepare_template) || out="failed $?"
+printf 'done\n' > "$case_root/done"
+wait "$holder"
+check test "$out" = "failed 1"
+check grep -q '^=== no prefix template for the rebuild ===$' "$log"
 
 printf 'seedcheck: %s failures\n' "$fails"
 test "$fails" -eq 0

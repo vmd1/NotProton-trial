@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <mach-o/loader.h>
+#include "../feats/compat.h"
 
 // Stubs for the compat layer, set by each test before calling a handler. The check owns
 // both sides, so what the handler includes and labels is under test, not the compat answers.
@@ -87,6 +88,9 @@ void np_compat_map_tool(void *mgr, uint32_t appid, const char *name) {
 }
 
 void np_compat_force_enable(void *mgr) { (void)mgr; }
+const char *np_compat_tool_name(const void *tool) {
+    return tool ? *(const char *const *)((const uint8_t *)tool + COMPAT_TOOL_NAME_OFF) : NULL;
+}
 
 const char *np_compat_tool_dir(void) { return "/fake/tool"; }
 const char *np_compat_tool_commandline(void) { return "/fake/run %verb%"; }
@@ -108,10 +112,78 @@ int np_webui_parse_into(uintptr_t message, const void *bytes, uint32_t len) {
 
 uintptr_t np_webui_registry(void) { return 1; }
 
+static const char *routes_seen[24];
+static uintptr_t   route_requests[24];
+static int       (*route_handlers[24])(uintptr_t, uintptr_t);
+static int         route_count;
+
 int np_webui_register_route(const char *name, uintptr_t req, uintptr_t resp,
                             int (*handler)(uintptr_t, uintptr_t)) {
-    (void)name; (void)req; (void)resp; (void)handler;
+    (void)resp;
+    if (route_count < 24) {
+        routes_seen[route_count] = name;
+        route_handlers[route_count] = handler;
+        route_requests[route_count++] = req;
+    }
     return 1;
+}
+
+static char g_support[256] = "/nonexistent";
+void np_support_path(char *buf, size_t size, const char *home, const char *rel) {
+    (void)home;
+    snprintf(buf, size, "%s%s%s", g_support, rel ? "/" : "", rel ? rel : "");
+}
+
+static uint32_t    saved_runner = 99;
+static const char *saved_text;
+static int         save_ok = 1;
+
+static char saved_build[128];
+static int  applied;
+
+static np_compat_tool_info_t stub_infos[] = {
+    { "notproton-26.1", "26.1", "CrossOver 26.1", false },
+    { "notproton-26.1-fex", "26.1", "CrossOver 26.1 (FEX)", true },
+};
+
+bool np_compat_tool_by_name(const char *name, size_t n, np_compat_tool_info_t *out) {
+    for (size_t i = 0; i < sizeof stub_infos / sizeof stub_infos[0]; i++)
+        if (strlen(stub_infos[i].name) == n && memcmp(stub_infos[i].name, name, n) == 0) {
+            *out = stub_infos[i];
+            return true;
+        }
+    return false;
+}
+
+int np_defaults_save(uint32_t runner, const char *text) {
+    saved_runner = runner;
+    saved_text = text;
+    saved_build[0] = '\0';
+    return save_ok;
+}
+
+int np_defaults_save_build(const char *build, uint32_t runner, const char *text) {
+    saved_runner = runner;
+    saved_text = text;
+    snprintf(saved_build, sizeof saved_build, "%s", build);
+    return save_ok;
+}
+
+static int apply_result = 1;
+static char saved_plugin[256];
+static unsigned saved_plugin_on = 99;
+
+int np_defaults_save_plugin(const char *id, unsigned on) {
+    snprintf(saved_plugin, sizeof saved_plugin, "%s", id);
+    saved_plugin_on = on;
+    return save_ok;
+}
+
+int np_defaults_apply_build(const char *build, uint32_t runner) {
+    saved_runner = runner;
+    snprintf(saved_build, sizeof saved_build, "%s", build);
+    applied = 1;
+    return save_ok ? apply_result : 0;
 }
 
 int np_webui_notify(const char *name, uintptr_t message) {
@@ -144,6 +216,99 @@ int np_log_first_hit(const void *anchor, unsigned long tag) {
     (void)anchor; (void)tag;
     return 1;
 }
+
+static const char *stub_live_json;
+char *np_pluginlaunch_json(uint32_t appid) {
+    (void)appid;
+    return strdup("[]");
+}
+
+char *np_pluginlaunch_present_json(uint32_t appid) {
+    (void)appid;
+    return strdup("[]");
+}
+
+int np_pluginlaunch_pick(uint32_t appid, const char *args) {
+    (void)appid; (void)args;
+    return 1;
+}
+
+int np_pluginlaunch_script(uint32_t appid, const char *what, char *script, size_t size, char *target,
+                           size_t target_size) {
+    (void)appid; (void)what; (void)script; (void)size;
+    if (target_size) *target = 0;
+    return 0;
+}
+
+static size_t live_tool_count;
+static const char *live_tool, *live_build, *live_arch;
+size_t np_compat_tool_builds(const char **names, const char **builds, const char **archs,
+                             size_t max) {
+    if (max < 1) return 0;
+    names[0] = "notproton-26.1";
+    builds[0] = "26.1";
+    archs[0] = "x86_64";
+    return 1;
+}
+static size_t live_mac_count;
+static const char *live_mac;
+size_t np_compat_mac_tools(const char **names, size_t max) {
+    if (max < 1) return 0;
+    names[0] = "fexmac";
+    return 1;
+}
+char *np_webpatch_live_json(const char *const *names, const char *const *builds,
+                            const char *const *archs, size_t count,
+                            const char *const *mac_tools, size_t mac_count) {
+    live_mac_count = mac_count;
+    live_mac = mac_count ? mac_tools[0] : NULL;
+    live_tool_count = count;
+    live_tool = count ? names[0] : NULL;
+    live_build = count ? builds[0] : NULL;
+    live_arch = count ? archs[0] : NULL;
+    return stub_live_json ? strdup(stub_live_json) : NULL;
+}
+
+// The prefix state has its own check, so here it is whatever the test sets.
+#include "../feats/prefixstate.h"
+#include <spawn.h>
+#include <sys/wait.h>
+const char *np_home_dir(void) { return "/home"; }
+static np_prefix_state_t stub_state;
+static int stub_rebuilding;
+void np_prefix_state(uint32_t appid, const char *tool, const np_prefix_roots_t *roots,
+                     np_prefix_state_t *st) {
+    (void)appid; (void)roots;
+    *st = stub_state;
+    snprintf(st->tool, sizeof st->tool, "%s", tool ? tool : "");
+}
+int np_prefix_rebuilding(const np_prefix_state_t *st) { (void)st; return stub_rebuilding; }
+int np_prefix_state_json(uint32_t appid, const np_prefix_state_t *st, char *out, size_t cap) {
+    return snprintf(out, cap, "{\"appid\":%u,\"tool\":\"%s\"}", appid, st->tool);
+}
+
+// Spawns are recorded instead of run, so the routes that start processes are checked by
+// what they would have started.
+#define SPAWN_ARGS_MAX 16
+static char spawned[SPAWN_ARGS_MAX][1024];
+static int spawned_count;
+static int spawn_result;
+static int stub_posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
+                            const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
+    (void)path; (void)fa; (void)attr; (void)envp;
+    spawned_count = 0;
+    for (; argv[spawned_count] && spawned_count < SPAWN_ARGS_MAX; spawned_count++)
+        snprintf(spawned[spawned_count], sizeof spawned[0], "%s", argv[spawned_count]);
+    *pid = 4242;
+    return spawn_result;
+}
+static pid_t stub_waitpid(pid_t pid, int *status, int options) {
+    (void)options;
+    *status = 0;
+    return pid;
+}
+#define posix_spawn stub_posix_spawn
+#define waitpid stub_waitpid
 
 #include "../feats/compatsvc.c"
 
@@ -612,6 +777,97 @@ static void specify_cases(void) {
     check(last_map_appid == 0, "a request with no appid has-bit reads as appid zero");
 }
 
+static void set_defaults_cases(void) {
+    reset();
+    int rc = set_defaults(build_specify_request(SPECIFY_HAS_APPID, 1, "WINEMSYNC=1\nMTL_HUD_ENABLED=0"),
+                          (uintptr_t)response_buf);
+    check(rc == RESULT_OK, "saved defaults succeed");
+    check(saved_runner == 1, "the appid names the runner");
+    check(saved_text && strcmp(saved_text, "WINEMSYNC=1\nMTL_HUD_ENABLED=0") == 0,
+          "the tool name carries the lines");
+
+    rc = set_defaults(build_specify_request(0, 1, ""), (uintptr_t)response_buf);
+    check(saved_runner == 0, "a request with no appid has-bit is Rosetta");
+    check(saved_text && saved_text[0] == '\0', "an empty request clears the defaults");
+
+    save_ok = 0;
+    rc = set_defaults(build_specify_request(SPECIFY_HAS_APPID, 0, "x"), (uintptr_t)response_buf);
+    check(rc == RESULT_FAIL, "a refused save fails the request");
+    save_ok = 1;
+}
+
+static void plugin_default_cases(void) {
+    reset();
+    int rc = set_plugin_default(build_specify_request(SPECIFY_HAS_APPID, 3, "NOTPROTON_MFX"),
+                                (uintptr_t)response_buf);
+    check(rc == RESULT_OK && saved_plugin_on == 3 && strcmp(saved_plugin, "NOTPROTON_MFX") == 0,
+          "a plugin row is saved as on by default for the platforms the appid names");
+    saved_plugin_on = 99;
+    rc = set_plugin_default(build_specify_request(SPECIFY_HAS_APPID, 4, "NOTPROTON_MFX"),
+                            (uintptr_t)response_buf);
+    check(rc == RESULT_FAIL && saved_plugin_on == 99, "a platform bit past macOS is refused");
+    rc = set_plugin_default(build_specify_request(SPECIFY_HAS_APPID, 1, "NOTPROTON_mfx"),
+                            (uintptr_t)response_buf);
+    check(rc == RESULT_FAIL && saved_plugin_on == 99, "a row ID with lowercase letters is refused");
+    rc = set_plugin_default(build_specify_request(0, 0, "NOTPROTON_MFX"), (uintptr_t)response_buf);
+    check(rc == RESULT_OK && saved_plugin_on == 0, "a request with no appid has-bit turns the row off by default");
+    save_ok = 0;
+    rc = set_plugin_default(build_specify_request(SPECIFY_HAS_APPID, 1, "NOTPROTON_MFX"),
+                            (uintptr_t)response_buf);
+    check(rc == RESULT_FAIL, "a refused plugin default fails the request");
+    save_ok = 1;
+}
+
+static void tool_defaults_cases(void) {
+    reset();
+    saved_runner = 99;
+    int rc = set_tool_defaults(build_specify_request(0, 0, "notproton-26.1-fex\nWINEMSYNC=1"),
+                               (uintptr_t)response_buf);
+    check(rc == RESULT_OK && saved_runner == 1 && strcmp(saved_build, "26.1") == 0,
+          "a tool's lines save to its build and runner");
+    check(saved_text && strcmp(saved_text, "WINEMSYNC=1") == 0, "the lines after the tool are saved");
+
+    rc = set_tool_defaults(build_specify_request(0, 0, "notproton-26.1"), (uintptr_t)response_buf);
+    check(rc == RESULT_OK && saved_runner == 0 && saved_text && saved_text[0] == '\0',
+          "a tool with no lines saves an empty set");
+
+    saved_build[0] = '\0';
+    rc = set_tool_defaults(build_specify_request(0, 0, "notproton-27.0\nWINEMSYNC=1"),
+                           (uintptr_t)response_buf);
+    check(rc == RESULT_FAIL && !saved_build[0], "a tool that is not installed saves nothing");
+    rc = set_tool_defaults(build_specify_request(0, 0, "notproton-26\nWINEMSYNC=1"),
+                           (uintptr_t)response_buf);
+    check(rc == RESULT_FAIL && !saved_build[0], "a tool name has to match whole");
+
+    char long_tool[200];
+    memset(long_tool, 'a', 150);
+    long_tool[150] = '\0';
+    rc = set_tool_defaults(build_specify_request(0, 0, long_tool), (uintptr_t)response_buf);
+    check(rc == RESULT_FAIL && !saved_build[0], "an overlong tool is refused before saving");
+
+    save_ok = 0;
+    rc = set_tool_defaults(build_specify_request(0, 0, "notproton-26.1\nWINEMSYNC=1"),
+                           (uintptr_t)response_buf);
+    check(rc == RESULT_FAIL, "a refused build save fails the request");
+    save_ok = 1;
+
+    applied = 0;
+    rc = apply_tool_defaults(build_specify_request(0, 0, "notproton-26.1"), (uintptr_t)response_buf);
+    check(rc == RESULT_OK && applied && saved_runner == 0 && strcmp(saved_build, "26.1") == 0,
+          "applying hands the tool's build and runner over");
+    applied = 0;
+    rc = apply_tool_defaults(build_specify_request(0, 0, "notproton-27.0"), (uintptr_t)response_buf);
+    check(rc == RESULT_FAIL && !applied, "applying a tool that is not installed does nothing");
+    save_ok = 0;
+    rc = apply_tool_defaults(build_specify_request(0, 0, "notproton-26.1"), (uintptr_t)response_buf);
+    check(rc == RESULT_FAIL, "a refused apply fails the request");
+    save_ok = 1;
+    apply_result = -1;
+    rc = apply_tool_defaults(build_specify_request(0, 0, "notproton-26.1"), (uintptr_t)response_buf);
+    check(rc == NP_COMPATSVC_PARTLY_APPLIED, "a partial apply says so, apart from one that changed nothing");
+    apply_result = 1;
+}
+
 static void no_manager_cases(void) {
     // When np_compat_manager returns NULL the handlers must cope.
     reset();
@@ -634,9 +890,24 @@ static void routes_state_cases(void) {
     check(np_compatsvc_routes() == NP_COMPATSVC_UNTRIED,
           "no route lookup yet reads as untried rather than absent");
 
+    route_count = 0;
     np_compatsvc_register(NULL, 0, 0, 0);
     check(np_compatsvc_routes() == NP_COMPATSVC_READY,
           "a client carrying every message type registers and reads as ready");
+    static const char *const defaults_routes[] = { ROUTE_SET_DEFAULTS, ROUTE_SET_TOOL_DEFAULTS,
+                                                   ROUTE_APPLY_TOOL_DEFAULTS, ROUTE_SET_SHOW_ALL };
+    int specify = -1, after = 1, same = 1;
+    for (int i = 0; i < route_count; i++)
+        if (strcmp(routes_seen[i], ROUTE_SPECIFY_COMPAT_TOOL) == 0) specify = i;
+    for (size_t r = 0; r < sizeof defaults_routes / sizeof defaults_routes[0]; r++) {
+        int at = -1;
+        for (int i = 0; i < route_count; i++)
+            if (strcmp(routes_seen[i], defaults_routes[r]) == 0) at = i;
+        after &= specify >= 0 && at > specify;
+        same &= at >= 0 && specify >= 0 && route_requests[at] == route_requests[specify];
+    }
+    check(after, "every defaults route registers after SpecifyCompatTool");
+    check(same, "every defaults route takes the SpecifyCompatTool request");
 
     // The stable client: the page specifies the tool directly and the build carries no
     // CompatManager types at all.
@@ -662,6 +933,147 @@ static void routes_state_cases(void) {
 
     g_routes = NP_COMPATSVC_UNTRIED;
     stub_absent_type = NULL;
+}
+
+static char scratch[PATH_MAX];
+
+static const char *answer(void) {
+    static char json[256];
+    json[0] = '\0';
+    pb_copy_string(captured_pb, captured_pb_len, RESP_DEFAULT, json, sizeof json);
+    return json;
+}
+
+static int exists(const char *name) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/%s", scratch, name);
+    return access(path, F_OK) == 0;
+}
+
+static void put(const char *name, const char *text) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/%s", scratch, name);
+    FILE *f = fopen(path, "w");
+    fputs(text, f);
+    fclose(f);
+}
+
+static void ready_to_rebuild(void) {
+    reset();
+    memset(&stub_state, 0, sizeof stub_state);
+    stub_rebuilding = 0;
+    spawned_count = 0;
+    spawn_result = 0;
+    stub_state.has_prefix = 1;
+    stub_state.needs_rebuild = 1;
+    snprintf(stub_state.compatdata, sizeof stub_state.compatdata, "%s", scratch);
+    snprintf(stub_state.tool_build, sizeof stub_state.tool_build, "27.0.0.41073-fex");
+    snprintf(stub_state.tool_flavor, sizeof stub_state.tool_flavor, "fex");
+    snprintf(stub_state.app, sizeof stub_state.app, "/Applications/NotProton.app/Contents/MacOS/NotProtonApp");
+    stub_tool_for_app_name = "notproton-fex-41073";
+    char status[PATH_MAX];
+    snprintf(status, sizeof status, "%s/notproton-rebuild", scratch);
+    unlink(status);
+}
+
+// Any page can call these, and two of them start the app, so each refusal is checked.
+static void rebuild_route_cases(void) {
+    snprintf(scratch, sizeof scratch, "%s/compatsvc.XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    if (!mkdtemp(scratch)) { check(0, "a scratch compatdata exists"); return; }
+
+    struct { const char *why; void (*set)(void); const char *want; } refusals[] = {
+        { "a prefix that needs no rebuild is not rebuilt", NULL, "{\"error\":\"none\"}" },
+        { "a rebuild already under way is not started twice", NULL, "{\"error\":\"busy\"}" },
+        { "a running game is not rebuilt under it", NULL, "{\"error\":\"running\"}" },
+        { "a missing app is reported, not started", NULL, "{\"error\":\"app\"}" },
+    };
+    for (int i = 0; i < 4; i++) {
+        ready_to_rebuild();
+        if (i == 0) stub_state.needs_rebuild = 0;
+        if (i == 1) stub_rebuilding = 1;
+        if (i == 2) stub_state.running = 1;
+        if (i == 3) stub_state.app[0] = '\0';
+        int rc = rebuild_prefix(build_request(REQ_HAS_APPID, 480), (uintptr_t)response_buf);
+        check(rc == RESULT_OK && strcmp(answer(), refusals[i].want) == 0, refusals[i].why);
+        check(spawned_count == 0, "a refused rebuild starts nothing");
+        check(!exists("notproton-rebuild"), "a refused rebuild writes no progress");
+    }
+
+    ready_to_rebuild();
+    int rc = backup_and_rebuild_prefix(build_request(REQ_HAS_APPID, 480), (uintptr_t)response_buf);
+    check(rc == RESULT_OK && strcmp(answer(), "{\"started\":true}") == 0, "a rebuild starts");
+    char log[PATH_MAX];
+    snprintf(log, sizeof log, "%s/notproton-run.log", scratch);
+    const char *want[] = { "/bin/sh", "-c", REBUILD_SCRIPT, stub_state.app, log, scratch,
+                           "notproton-fex-41073", "27.0.0.41073-fex", "fex", "keep-backup" };
+    int same = spawned_count == 10;
+    for (int i = 0; same && i < 10; i++) same = strcmp(spawned[i], want[i]) == 0;
+    check(same, "the app gets the prefix, the tool Steam would run, and the backup choice");
+    check(exists("notproton-rebuild"), "a started rebuild reads as under way before the app reports");
+
+    ready_to_rebuild();
+    char status_path[PATH_MAX], victim[PATH_MAX], lock_path[PATH_MAX];
+    snprintf(status_path, sizeof status_path, "%s/notproton-rebuild", scratch);
+    snprintf(victim, sizeof victim, "%s/keep", scratch);
+    snprintf(lock_path, sizeof lock_path, "%s/.notproton-rebuild.lock", scratch);
+    put("keep", "untouched");
+    symlink(victim, status_path);
+    rebuild_prefix(build_request(REQ_HAS_APPID, 480), (uintptr_t)response_buf);
+    struct stat info;
+    check(spawned_count == 0 && stat(victim, &info) == 0 && info.st_size == 9,
+          "a symlinked status neither truncates its target nor starts a rebuild");
+    ready_to_rebuild();
+    int claim = open(lock_path, O_RDWR);
+    if (claim < 0 || flock(claim, LOCK_EX | LOCK_NB) != 0) abort();
+    put("notproton-rebuild", "copy\n4242\n");
+    rebuild_prefix(build_request(REQ_HAS_APPID, 480), (uintptr_t)response_buf);
+    check(spawned_count == 0 && strcmp(answer(), "{\"error\":\"busy\"}") == 0,
+          "the actual rebuild lock refuses a launch even when the state snapshot is stale");
+    close(claim);
+
+    ready_to_rebuild();
+    rebuild_prefix(build_request(REQ_HAS_APPID, 480), (uintptr_t)response_buf);
+    check(spawned_count == 10 && strcmp(spawned[9], "discard-backup") == 0,
+          "a plain rebuild discards the original");
+
+    ready_to_rebuild();
+    spawn_result = 1;
+    rebuild_prefix(build_request(REQ_HAS_APPID, 480), (uintptr_t)response_buf);
+    check(strcmp(answer(), "{\"error\":\"spawn\"}") == 0, "a rebuild that cannot start says so");
+    check(!exists("notproton-rebuild"), "a rebuild that cannot start leaves no progress behind");
+
+    ready_to_rebuild();
+    rc = rebuild_prefix(build_request(0, 0), (uintptr_t)response_buf);
+    check(rc == RESULT_FAIL && spawned_count == 0, "a request with no appid starts nothing");
+
+    ready_to_rebuild();
+    open_prefix_log(build_request(REQ_HAS_APPID, 480), (uintptr_t)response_buf);
+    check(strcmp(answer(), "{\"error\":\"log\"}") == 0 && spawned_count == 0,
+          "a missing log is not opened");
+    put("notproton-run.log", "x\n");
+    open_prefix_log(build_request(REQ_HAS_APPID, 480), (uintptr_t)response_buf);
+    check(strcmp(answer(), "{\"opened\":true}") == 0 && spawned_count == 4
+          && strcmp(spawned[0], "/bin/sh") == 0 && strcmp(spawned[3], log) == 0
+          && strcmp(spawned[2], "/usr/bin/open -t \"$0\" &") == 0,
+          "the log opens in the background, so Steam does not wait on LaunchServices");
+    unlink(log);
+    symlink(victim, log);
+    spawned_count = 0;
+    open_prefix_log(build_request(REQ_HAS_APPID, 480), (uintptr_t)response_buf);
+    check(spawned_count == 0, "a symlinked log is not opened");
+
+    ready_to_rebuild();
+    put("notproton-rebuild", "done\n1\n");
+    prefix_state(build_request(REQ_HAS_APPID, 480), (uintptr_t)response_buf);
+    check(exists("notproton-rebuild"), "a finished rebuild remains available to other pages");
+    put("notproton-rebuild", "copy\n1\n");
+    stub_rebuilding = 1;
+    prefix_state(build_request(REQ_HAS_APPID, 480), (uintptr_t)response_buf);
+    check(exists("notproton-rebuild"), "a rebuild under way keeps its progress");
+
+    char cmd[PATH_MAX + 16];
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", scratch);
+    if (system(cmd) != 0) fprintf(stderr, "could not remove %s\n", scratch);
 }
 
 static void string_field_cases(void) {
@@ -703,6 +1115,194 @@ static void string_field_cases(void) {
     check(result != NULL && result[0] == '\0', "a null string field returns empty");
 }
 
+static void show_all_cases(void) {
+    char dir[] = "out/compatsvc-showall.XXXXXX";
+    if (!mkdtemp(dir)) { check(0, "a scratch support folder exists"); return; }
+    snprintf(g_support, sizeof g_support, "%s", dir);
+    char flag[512];
+    snprintf(flag, sizeof flag, "%s/%s", dir, NP_SHOW_ALL_PLUGINS_FILE);
+
+    route_count = 0;
+    g_routes = NP_COMPATSVC_UNTRIED;
+    stub_absent_type = NULL;
+    np_compatsvc_register(NULL, 0, 0, 0);
+    int (*h)(uintptr_t, uintptr_t) = NULL;
+    for (int i = 0; i < route_count; i++)
+        if (strcmp(routes_seen[i], ROUTE_SET_SHOW_ALL) == 0) h = route_handlers[i];
+    check(h != NULL, "show all: registered");
+    if (!h) return;
+
+    uint8_t req[64] = {0};
+    *(uint32_t *)(req + REQ_HAS_BITS_OFF) = SPECIFY_HAS_APPID;
+    *(uint32_t *)(req + SPECIFY_APPID_OFF) = 1;
+    check(h((uintptr_t)req, 0) == RESULT_OK && access(flag, F_OK) == 0, "show all: on writes the flag");
+    check(h((uintptr_t)req, 0) == RESULT_OK && access(flag, F_OK) == 0, "show all: on again");
+    *(uint32_t *)(req + SPECIFY_APPID_OFF) = 0;
+    check(h((uintptr_t)req, 0) == RESULT_OK && access(flag, F_OK) != 0, "show all: off removes it");
+    check(h((uintptr_t)req, 0) == RESULT_OK, "show all: off again");
+    rmdir(dir);
+    snprintf(g_support, sizeof g_support, "/nonexistent");
+}
+
+static void fix_notice_cases(void) {
+    char dir[] = "out/compatsvc-notices.XXXXXX";
+    if (!mkdtemp(dir)) { check(0, "a scratch support folder exists"); return; }
+    snprintf(g_support, sizeof g_support, "%s", dir);
+    char alerts[512], marks[512], dismissed[512];
+    snprintf(alerts, sizeof alerts, "%s/%s", dir, NP_HIDE_FIX_ALERTS_FILE);
+    snprintf(marks, sizeof marks, "%s/%s", dir, NP_HIDE_FIX_MARKS_FILE);
+    snprintf(dismissed, sizeof dismissed, "%s/%s", dir, NP_DISMISSED_MARKS_FILE);
+
+    route_count = 0;
+    g_routes = NP_COMPATSVC_UNTRIED;
+    stub_absent_type = NULL;
+    np_compatsvc_register(NULL, 0, 0, 0);
+    int (*set)(uintptr_t, uintptr_t) = NULL, (*mark)(uintptr_t, uintptr_t) = NULL;
+    for (int i = 0; i < route_count; i++) {
+        if (strcmp(routes_seen[i], ROUTE_SET_FIX_NOTICES) == 0) set = route_handlers[i];
+        if (strcmp(routes_seen[i], ROUTE_DISMISS_MARK) == 0) mark = route_handlers[i];
+    }
+    check(set != NULL && mark != NULL, "notices: registered");
+    if (!set || !mark) return;
+
+    uint8_t req[64] = {0};
+    *(uint32_t *)(req + REQ_HAS_BITS_OFF) = SPECIFY_HAS_APPID;
+    *(uint32_t *)(req + SPECIFY_APPID_OFF) = 3;
+    check(set((uintptr_t)req, 0) == RESULT_OK && access(alerts, F_OK) == 0 && access(marks, F_OK) == 0,
+          "notices: both off");
+    *(uint32_t *)(req + SPECIFY_APPID_OFF) = 2;
+    check(set((uintptr_t)req, 0) == RESULT_OK && access(alerts, F_OK) != 0 && access(marks, F_OK) == 0,
+          "notices: alerts back on, marks still off");
+    *(uint32_t *)(req + SPECIFY_APPID_OFF) = 4;
+    check(set((uintptr_t)req, 0) == RESULT_FAIL && access(marks, F_OK) == 0, "notices: refuses an unknown bit");
+    *(uint32_t *)(req + SPECIFY_APPID_OFF) = 0;
+    check(set((uintptr_t)req, 0) == RESULT_OK && access(alerts, F_OK) != 0 && access(marks, F_OK) != 0,
+          "notices: both on");
+
+    static char key[] = "NOTPROTON_ONE";
+    static uint8_t str[24];
+    *(const char **)str = key;
+    str[23] = (uint8_t)0xFF;
+    *(uint32_t *)(req + SPECIFY_APPID_OFF) = 631510;
+    *(uintptr_t *)(req + SPECIFY_TOOL_NAME_OFF) = (uintptr_t)str;
+    check(mark((uintptr_t)req, 0) == RESULT_OK, "mark: saves");
+    char got[64] = "";
+    FILE *f = fopen(dismissed, "r");
+    size_t len = f ? fread(got, 1, sizeof got - 1, f) : 0;
+    if (f) fclose(f);
+    check(len == 21 && strcmp(got, "631510\tNOTPROTON_ONE\n") == 0, "mark: its own file, one line");
+    unlink(dismissed);
+    rmdir(dir);
+    snprintf(g_support, sizeof g_support, "/nonexistent");
+}
+
+static void dismiss_cases(void) {
+    char dir[] = "out/compatsvc-dismiss.XXXXXX";
+    if (!mkdtemp(dir)) { check(0, "a scratch support folder exists"); return; }
+    snprintf(g_support, sizeof g_support, "%s", dir);
+    char file[512];
+    snprintf(file, sizeof file, "%s/%s", dir, NP_DISMISSED_FIXES_FILE);
+
+    route_count = 0;
+    g_routes = NP_COMPATSVC_UNTRIED;
+    stub_absent_type = NULL;
+    np_compatsvc_register(NULL, 0, 0, 0);
+    int (*h)(uintptr_t, uintptr_t) = NULL;
+    for (int i = 0; i < route_count; i++)
+        if (strcmp(routes_seen[i], ROUTE_DISMISS_FIXES) == 0) h = route_handlers[i];
+    check(h != NULL, "dismiss: registered");
+    if (!h) return;
+
+    static char keys[] = "NOTPROTON_ONE\nNOTPROTON_TWO";
+    static uint8_t str[24];
+    *(const char **)str = keys;
+    str[23] = (uint8_t)0xFF;
+    uint8_t req[64] = {0};
+    *(uint32_t *)(req + REQ_HAS_BITS_OFF) = SPECIFY_HAS_APPID;
+    *(uint32_t *)(req + SPECIFY_APPID_OFF) = 631510;
+    *(uintptr_t *)(req + SPECIFY_TOOL_NAME_OFF) = (uintptr_t)str;
+    check(h((uintptr_t)req, 0) == RESULT_OK, "dismiss: saves");
+    char got[128] = "";
+    FILE *f = fopen(file, "r");
+    size_t len = f ? fread(got, 1, sizeof got - 1, f) : 0;
+    if (f) fclose(f);
+    check(len == 42 && strcmp(got, "631510\tNOTPROTON_ONE\n631510\tNOTPROTON_TWO\n") == 0,
+          "dismiss: one line per fix, under its game");
+
+    check(h((uintptr_t)req, 0) == RESULT_OK, "dismiss: saving the same fixes again is fine");
+    static char again[] = "NOTPROTON_TWO\nNOTPROTON_THREE\nNOTPROTON_THREE";
+    *(const char **)str = again;
+    check(h((uintptr_t)req, 0) == RESULT_OK, "dismiss: saves a mix of old and new");
+    char all[256] = "";
+    f = fopen(file, "r");
+    len = f ? fread(all, 1, sizeof all - 1, f) : 0;
+    if (f) fclose(f);
+    check(strcmp(all, "631510\tNOTPROTON_ONE\n631510\tNOTPROTON_TWO\n631510\tNOTPROTON_THREE\n") == 0,
+          "dismiss: a fix already saved isn't saved again");
+    truncate(file, 0);
+    f = fopen(file, "w");
+    if (f) { fputs("631510\tNOTPROTON_ONE\n631510\tNOTPROTON_TWO\n", f); fclose(f); }
+    *(const char **)str = keys;
+    char big[512];
+    snprintf(big, sizeof big, "%s/%s", dir, NP_DISMISSED_MARKS_FILE);
+    f = fopen(big, "w");
+    for (int i = 0; f && i < NP_DISMISSED_MAX / 20; i++) fputs("1\tNOTPROTON_FILLER_X\n", f);
+    if (f) fclose(f);
+    int (*m)(uintptr_t, uintptr_t) = NULL;
+    for (int i = 0; i < route_count; i++)
+        if (strcmp(routes_seen[i], ROUTE_DISMISS_MARK) == 0) m = route_handlers[i];
+    struct stat before, after;
+    stat(big, &before);
+    check(m && m((uintptr_t)req, 0) == RESULT_FAIL, "dismiss: a full file is refused");
+    stat(big, &after);
+    check(before.st_size == after.st_size, "dismiss: and isn't grown past what the panel reads");
+    unlink(big);
+
+    static char bad[] = "NOTPROTON_ONE\n../evil";
+    *(const char **)str = bad;
+    check(h((uintptr_t)req, 0) == RESULT_FAIL, "dismiss: refuses a key that is not a plugin's");
+    *(const char **)str = keys;
+    *(uint32_t *)(req + REQ_HAS_BITS_OFF) = 0;
+    check(h((uintptr_t)req, 0) == RESULT_FAIL, "dismiss: refuses without a game");
+    f = fopen(file, "r");
+    len = f ? fread(got, 1, sizeof got - 1, f) : 0;
+    if (f) fclose(f);
+    check(len == 42, "dismiss: a refused request writes nothing");
+    unlink(file);
+    rmdir(dir);
+    snprintf(g_support, sizeof g_support, "/nonexistent");
+}
+
+static void get_plugins_cases(void) {
+    route_count = 0;
+    g_routes = NP_COMPATSVC_UNTRIED;
+    stub_absent_type = NULL;
+    np_compatsvc_register(NULL, 0, 0, 0);
+    int (*h)(uintptr_t, uintptr_t) = NULL;
+    uintptr_t req = 0, state_req = 0;
+    for (int i = 0; i < route_count; i++) {
+        if (strcmp(routes_seen[i], ROUTE_GET_PLUGINS) == 0) { h = route_handlers[i]; req = route_requests[i]; }
+        if (strcmp(routes_seen[i], ROUTE_PREFIX_STATE) == 0) state_req = route_requests[i];
+    }
+    check(h != NULL, "plugins: registered");
+    check(h && req == state_req, "plugins: takes the GetCompatTools request like PrefixState");
+    if (!h) return;
+
+    uint8_t response_buf[64] = {0};
+    stub_live_json = "{\"s\":0,\"r\":{\"NOTPROTON_A\":1},\"f\":[{\"k\":\"NOTPROTON_A\"}],\"v\":[]}";
+    check(h(build_request(REQ_HAS_APPID, 0), (uintptr_t)response_buf) == RESULT_OK
+          && strcmp(answer(), stub_live_json) == 0, "plugins: the list is the answer");
+    check(live_tool_count == 1 && live_tool && strcmp(live_tool, "notproton-26.1") == 0
+          && strcmp(live_build, "26.1") == 0 && strcmp(live_arch, "x86_64") == 0,
+          "plugins: variants survive a refresh");
+    check(live_mac_count == 1 && live_mac && strcmp(live_mac, "fexmac") == 0,
+          "plugins: the tool list reaches the panel");
+    stub_live_json = NULL;
+    check(h(build_request(REQ_HAS_APPID, 0), (uintptr_t)response_buf) == RESULT_FAIL,
+          "plugins: a list that cannot be read fails the call");
+    g_routes = NP_COMPATSVC_UNTRIED;
+}
+
 int main(void) {
     offered_cases();
     hidden_cases();
@@ -713,15 +1313,23 @@ int main(void) {
     fallback_cases();
     active_flag_cases();
     specify_cases();
+    set_defaults_cases();
+    plugin_default_cases();
+    tool_defaults_cases();
     no_manager_cases();
     routes_state_cases();
     string_field_cases();
+    rebuild_route_cases();
+    show_all_cases();
+    dismiss_cases();
+    fix_notice_cases();
+    get_plugins_cases();
 
     if (failures) {
         printf("==> compatsvc: %d check(s) failed\n", failures);
         return 1;
     }
     printf("==> compatsvc: the tool list, the none entry, the priorities, the specify "
-           "handler, and the route states all answer\n");
+           "handler, the route states and the rebuild routes all answer\n");
     return 0;
 }

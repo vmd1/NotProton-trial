@@ -43,6 +43,8 @@ struct WinePrefix: Sendable, Hashable, Identifiable {
     var id: String { "\(library.root.path(percentEncoded: false))#\(appID)" }
 
     var title: String { name ?? String(localized: "App \(appID)") }
+
+    var isShortcut: Bool { UInt32(appID).map { $0 & 0x8000_0000 != 0 } ?? false }
 }
 
 struct PrefixUsage: Sendable {
@@ -69,9 +71,8 @@ enum PrefixStore {
 
         var roots: [URL] = []
         for line in text.split(separator: "\n") {
-            let fields = line.split(separator: "\"").map(String.init)
-                .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-            guard fields.count >= 2, fields[0] == "path" else { continue }
+            let fields = vdfFields(line)
+            guard fields.count >= 2, fields[0] == "path", !fields[1].isEmpty else { continue }
             roots.append(URL(filePath: fields[1]))
         }
 
@@ -98,7 +99,11 @@ enum PrefixStore {
     }
 
     // Every appid under compatdata that actually has a prefix.
-    static func all(libraries: [SteamLibrary] = PrefixStore.libraries()) -> [WinePrefix] {
+    static func all(
+        libraries: [SteamLibrary] = PrefixStore.libraries(),
+        userdata: URL = SupportPaths.Steam.userData.appending(path: "userdata")
+    ) -> [WinePrefix] {
+        var shortcuts: [String: String]?
         var found: [WinePrefix] = []
         for library in libraries {
             let entries = (try? FileManager.default.contentsOfDirectory(
@@ -115,10 +120,16 @@ enum PrefixStore {
                     isDirectory.boolValue
                 else { continue }
 
+                var name = appName(appID: appID, in: library)
+                if name == nil, let id = UInt32(appID), id & 0x8000_0000 != 0 {
+                    if shortcuts == nil { shortcuts = shortcutNames(userdata: userdata) }
+                    name = shortcuts?[appID]
+                }
+
                 found.append(
                     WinePrefix(
                         appID: appID,
-                        name: appName(appID: appID, in: library),
+                        name: name,
                         library: library,
                         lastUsed: (try? pfx.resourceValues(forKeys: [.contentModificationDateKey]))?
                             .contentModificationDate
@@ -136,6 +147,74 @@ enum PrefixStore {
         manifestValue("name", appID: appID, in: library)
     }
 
+    static func shortcutNames(userdata: URL) -> [String: String] {
+        let accounts = (try? FileManager.default.contentsOfDirectory(
+            at: userdata, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+        )) ?? []
+        var names: [String: String] = [:]
+        for account in accounts.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let vdf = account.appending(path: "config/shortcuts.vdf")
+            guard let data = try? Data(contentsOf: vdf) else { continue }
+            names.merge(shortcutNames(vdf: data)) { first, _ in first }
+        }
+        return names
+    }
+
+    static func shortcutNames(vdf data: Data) -> [String: String] {
+        let bytes = [UInt8](data)
+        var names: [String: String] = [:]
+        var offset = 0
+
+        func cString() -> String? {
+            guard let end = bytes[offset...].firstIndex(of: 0) else { return nil }
+            defer { offset = end + 1 }
+            return String(decoding: bytes[offset..<end], as: UTF8.self)
+        }
+
+        func skip(_ count: Int) -> Bool {
+            guard bytes.count - offset >= count else { return false }
+            offset += count
+            return true
+        }
+
+        // Binary KeyValues: type byte, key, value; 0x08 closes a map.
+        func map(depth: Int) -> Bool {
+            guard depth < 16 else { return false }
+            var appID: UInt32?
+            var appName: String?
+            while offset < bytes.count {
+                let type = bytes[offset]
+                offset += 1
+                if type == 0x08 { break }
+                guard let key = cString()?.lowercased() else { return false }
+                switch type {
+                case 0x00:
+                    guard map(depth: depth + 1) else { return false }
+                case 0x01:
+                    guard let value = cString() else { return false }
+                    if key == "appname" { appName = value }
+                case 0x02:
+                    guard bytes.count - offset >= 4 else { return false }
+                    if key == "appid" {
+                        appID = bytes[offset..<offset + 4].reversed().reduce(0) { $0 << 8 | UInt32($1) }
+                    }
+                    offset += 4
+                case 0x03, 0x04, 0x06:
+                    guard skip(4) else { return false }
+                case 0x07, 0x0a:
+                    guard skip(8) else { return false }
+                default:
+                    return false
+                }
+            }
+            if let appID, let appName, !appName.isEmpty { names[String(appID)] = appName }
+            return true
+        }
+
+        _ = map(depth: 0)
+        return names
+    }
+
     static func installDirectory(of prefix: WinePrefix) -> URL? {
         guard let folder = manifestValue("installdir", appID: prefix.appID, in: prefix.library)
         else { return nil }
@@ -147,11 +226,25 @@ enum PrefixStore {
         let manifest = library.steamapps.appending(path: "appmanifest_\(appID).acf")
         guard let text = try? String(contentsOf: manifest, encoding: .utf8) else { return nil }
         for line in text.split(separator: "\n") {
-            let fields = line.split(separator: "\"").map(String.init)
-                .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            let fields = vdfFields(line)
             if fields.count >= 2, fields[0] == key { return fields[1] }
         }
         return nil
+    }
+
+    // Steam escapes \" \\ \n and \t inside quoted values.
+    private static func vdfFields(_ line: Substring) -> [String] {
+        line.matches(of: #/"((?:[^"\\]|\\.)*)"/#)
+            .map {
+                String($0.1).replacing(#/\\(.)/#) { escape -> String in
+                    switch escape.1 {
+                    case "n": "\n"
+                    case "t": "\t"
+                    case "\\", "\"": String(escape.1)
+                    default: String(escape.0)
+                    }
+                }
+            }
     }
 
     static let backupPrefix = "pfx.previous"
@@ -306,17 +399,68 @@ enum PrefixStore {
         _ prefix: WinePrefix, root: URL = serverRoot, lsof: String = "/usr/sbin/lsof",
         drainTimeout: DispatchTimeInterval = .seconds(2)
     ) -> Bool {
-        let lock = open(prefix.root.appending(path: ".notproton-prefix.lock").path(percentEncoded: false), O_RDWR | O_NOFOLLOW | O_CLOEXEC)
-        if lock >= 0 {
-            defer { FileLock.release(lock) }
-            var info = stat()
-            guard fstat(lock, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-                flock(lock, LOCK_EX | LOCK_NB) == 0
-            else { return true }
-        } else if errno != ENOENT {
-            return true
-        }
+        isClaimed(prefix) || serverIsBusy(prefix, root: root, lsof: lsof, drainTimeout: drainTimeout)
+    }
 
+    // The lock only, without the wineserver check. A running game does not hold it.
+    static func isClaimed(_ prefix: WinePrefix) -> Bool {
+        let lock = open(lockPath(of: prefix), O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        guard lock >= 0 else { return errno != ENOENT }
+        defer { FileLock.release(lock) }
+        return !locked(lock)
+    }
+
+    // A launch takes this lock while it sets the prefix up. Holding it stops a launch from
+    // starting partway through a rebuild/delete.
+    static func claim(
+        _ prefix: WinePrefix, root: URL = serverRoot, lsof: String = "/usr/sbin/lsof",
+        drainTimeout: DispatchTimeInterval = .seconds(2)
+    ) -> PrefixClaim? {
+        let lock = open(lockPath(of: prefix), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard lock >= 0 else {
+            guard errno == ENOENT,
+                !serverIsBusy(prefix, root: root, lsof: lsof, drainTimeout: drainTimeout)
+            else { return nil }
+            return PrefixClaim(fd: -1)
+        }
+        guard locked(lock), !serverIsBusy(prefix, root: root, lsof: lsof, drainTimeout: drainTimeout)
+        else {
+            FileLock.release(lock)
+            return nil
+        }
+        return PrefixClaim(fd: lock)
+    }
+
+    private static func lockPath(of prefix: WinePrefix) -> String {
+        prefix.root.appending(path: ".notproton-prefix.lock").path(percentEncoded: false)
+    }
+
+    private static func locked(_ fd: Int32) -> Bool {
+        var info = stat()
+        return fstat(fd, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
+            && flock(fd, LOCK_EX | LOCK_NB) == 0
+    }
+
+    static func serverProcesses(in dir: URL, lsof: String = "/usr/sbin/lsof") -> [pid_t] {
+        guard FileManager.default.fileExists(atPath: dir.path(percentEncoded: false)),
+            let result = try? Shell.run(lsof, ["-t", "+D", dir.path(percentEncoded: false)], drainTimeout: .seconds(2))
+        else { return [] }
+        let pids = result.stdout.split(whereSeparator: \.isNewline).compactMap { pid_t($0) }
+        return Set(pids.filter { $0 > 1 && $0 != getpid() }).sorted()
+    }
+
+    static func running(
+        _ prefixes: [WinePrefix], root: URL = serverRoot, lsof: String = "/usr/sbin/lsof"
+    ) -> [WinePrefix] {
+        prefixes.filter { prefix in
+            guard let dir = serverDirectory(of: prefix, root: root) else { return false }
+            return !serverProcesses(in: dir, lsof: lsof).isEmpty
+        }
+    }
+
+    private static func serverIsBusy(
+        _ prefix: WinePrefix, root: URL, lsof: String, drainTimeout: DispatchTimeInterval
+    ) -> Bool {
         guard let dir = serverDirectory(of: prefix, root: root),
             FileManager.default.fileExists(atPath: dir.path(percentEncoded: false))
         else { return false }
@@ -328,5 +472,13 @@ enum PrefixStore {
         if !result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
 
         return result.outputLost || !result.stderr.isEmpty
+    }
+}
+
+struct PrefixClaim {
+    fileprivate let fd: Int32
+
+    func release() {
+        if fd >= 0 { FileLock.release(fd) }
     }
 }

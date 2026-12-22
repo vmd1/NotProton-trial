@@ -19,6 +19,36 @@ enum RunnerInstaller {
             )
         }
 
+        try copyRunner(build, from: install, replacingExisting: replacingExisting, runners: runners)
+        placeIconMask(from: install.bundle, runners: runners)
+        return build
+    }
+
+    // winemac.drv loads this from $CX_ROOT/../../Resources. Without it, the dock icon is not put into squircle jail.
+    static let iconMask = "app-icon-roundrect-mask.png"
+
+    static func placeIconMask(from bundle: URL, runners: URL = SupportPaths.runners) {
+        let fm = FileManager.default
+        let source = bundle.appending(path: "Contents/Resources/\(iconMask)")
+        let folder = runners.appending(path: "Resources")
+        let target = folder.appending(path: iconMask)
+        guard fm.fileExists(atPath: source.path(percentEncoded: false)),
+              !fm.contentsEqual(atPath: source.path(percentEncoded: false), andPath: target.path(percentEncoded: false))
+        else { return }
+        let staging = folder.appending(path: ".\(iconMask).\(UUID().uuidString)")
+        do {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            try fm.copyItem(at: source, to: staging)
+            _ = try fm.replaceItemAt(target, withItemAt: staging)
+        } catch {
+            // Not fatal, but icons are not put in squircle jail without it.
+            try? fm.removeItem(at: staging)
+        }
+    }
+
+    private static func copyRunner(
+        _ build: RunnerBuild, from install: CrossOverInstall, replacingExisting: Bool, runners: URL
+    ) throws {
         let fm = FileManager.default
         let target = SupportPaths.runnerRoot(forBuild: build.id, runners: runners)
 
@@ -29,17 +59,31 @@ enum RunnerInstaller {
             let staging = target.deletingLastPathComponent()
                 .appending(path: ".\(target.lastPathComponent).new")
             try? fm.removeItem(at: staging)
+            defer { try? fm.removeItem(at: staging) }
             try copyPayload(from: install.crossOverRoot, to: staging)
-            if occupied {
-                try fm.removeItem(at: target)
+            try verifyClone(build: build, root: staging.appending(path: "CrossOver"))
+            guard occupied else {
+                try fm.moveItem(at: staging, to: target)
+                return
             }
-            try fm.moveItem(at: staging, to: target)
+            // Deleting in place can fail part way and leave half a runner. A fresh name each time
+            // keeps a leftover that would not delete from blocking the next repair.
+            let trash = target.deletingLastPathComponent()
+                .appending(path: ".\(target.lastPathComponent).\(UUID().uuidString).removing")
+            removeLeftoverRemovals(runners: runners)
+            try fm.moveItem(at: target, to: trash)
+            do {
+                try fm.moveItem(at: staging, to: target)
+            } catch {
+                try? fm.moveItem(at: trash, to: target)
+                throw error
+            }
+            try? fm.removeItem(at: trash)
+            return
         }
 
         let cloned = SupportPaths.clonedRoot(forBuild: build.id, runners: runners)
         try verifyClone(build: build, root: cloned)
-
-        return build
     }
 
     static let removeStep = String(localized: "Remove build")
@@ -60,14 +104,16 @@ enum RunnerInstaller {
         guard FileManager.default.fileExists(atPath: path) else {
             throw StepFailure(step: removeStep, detail: String(localized: "Build \(build) is not set up."))
         }
-        guard !running(target) else {
+        let fm = FileManager.default
+        // Variant runners are clones of this build, so they go with it.
+        let variants = RunnerStore.variantEntries(ofBuild: build, in: runners)
+        guard !running(target), !variants.contains(where: running) else {
             throw StepFailure(
                 step: removeStep,
                 detail: String(localized: "A game or Wine tool is still running on build \(build). Quit it first.")
             )
         }
 
-        let fm = FileManager.default
         let trash = target.deletingLastPathComponent().appending(path: ".\(target.lastPathComponent).removing")
         removeLeftoverRemovals(runners: runners)
         try WriteRefused.catching(path) { try fm.moveItem(at: target, to: trash) }
@@ -81,6 +127,9 @@ enum RunnerInstaller {
             throw error
         }
         try WriteRefused.catching(trash) { try fm.removeItem(at: trash) }
+        for variant in variants {
+            try? fm.removeItem(at: variant)
+        }
         let failures = removeStalePrefixTemplates(runners: runners, libraries: libraries)
         if !failures.isEmpty {
             throw StepFailure(step: removeStep, detail: failures.map(\.detail).joined(separator: "\n"))
@@ -129,7 +178,7 @@ enum RunnerInstaller {
                     if errno == ENOENT { continue }
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
-                let lock = openat(parent, ".notproton-template.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+                let lock = openat(parent, SupportPaths.prefixTemplateLock, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
                 guard lock >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
                 defer { FileLock.release(lock) }
                 var lockInfo = stat()
@@ -150,8 +199,10 @@ enum RunnerInstaller {
                 guard fstat(root, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
                 guard info.st_mode & S_IFMT == S_IFDIR else { throw POSIXError(.ENOTDIR) }
 
-                for name in try templateDirectoryNames(root) where !kept.contains(name) {
-                    let template = name.wholeMatch(of: #/crossover-[A-Za-z0-9.-]+-(x86_64|aarch64)-unix/#) != nil
+                for name in try templateDirectoryNames(root) {
+                    let slot = String(name.prefix { $0 != "+" })
+                    if kept.contains(slot) { continue }
+                    let template = SupportPaths.isPrefixTemplateName(name)
                     guard template || (builds.isEmpty && name == SupportPaths.bridgeCacheFolder) else { continue }
                     do {
                         try removeTemplateEntry(name, in: root, device: info.st_dev)

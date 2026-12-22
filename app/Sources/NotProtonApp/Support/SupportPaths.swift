@@ -23,6 +23,20 @@ enum SupportPaths {
     static var bridge: URL { support.appending(path: "bridge") }
     static var runners: URL { support.appending(path: "runners") }
     static var backups: URL { support.appending(path: "backups") }
+    static var plugins: URL { support.appending(path: "plugins") }
+    static var variants: URL { support.appending(path: "variants") }
+
+    // Kept in sync with np_config_path in file.c.
+    static var config: URL { config(environment: ProcessInfo.processInfo.environment, home: home) }
+
+    static func config(environment: [String: String], home: URL) -> URL {
+        if let xdg = environment["XDG_CONFIG_HOME"], xdg.hasPrefix("/") {
+            return URL(filePath: xdg).appending(path: supportDirName)
+        }
+        return home.appending(path: ".config/\(supportDirName)")
+    }
+
+    static var configPlugins: URL { config.appending(path: "plugins") }
     static var launchers: URL { support.appending(path: "launchers") }
 
     static var signatures: URL {
@@ -31,8 +45,10 @@ enum SupportPaths {
 
     static var fonts: URL { support.appending(path: "fonts") }
     static var overlayShim: URL { support.appending(path: "overlay-shim.dylib") }
+    static var pluginHost: URL { support.appending(path: "plugin-host.dylib") }
     static var iconmaker: URL { support.appending(path: "iconmaker") }
     static var appinfo: URL { support.appending(path: "appinfo") }
+    static var ownlaunch: URL { support.appending(path: "ownlaunch") }
 
     static var packageDownloads: URL {
         home.appending(path: "Library/Caches/\(supportDirName)/valve-packages")
@@ -43,6 +59,9 @@ enum SupportPaths {
     }
 
     static var deployedVersion: URL { support.appending(path: "dylib.version") }
+
+    static var rumbleOff: URL { support.appending(path: "rumble-off") }
+    static var inputgenOff: URL { support.appending(path: "inputgen-off") }
 
     // Read by the dylib at Steam launch, in np_compat_load_tool_list.
     static var toolList: URL { support.appending(path: "tools") }
@@ -64,10 +83,22 @@ enum SupportPaths {
     }
 
     static func prefixTemplate(forBuild build: String, flavor: CompatTool.Flavor, in library: SteamLibrary) -> URL {
-        library.compatdata.appending(path: prefixTemplateFolder).appending(path: "crossover-\(build)-\(flavor.unixDir)")
+        library.compatdata.appending(path: prefixTemplateFolder).appending(path: prefixTemplateName(forBuild: build, flavor: flavor))
+    }
+
+    static func prefixTemplateName(forBuild build: String, flavor: CompatTool.Flavor) -> String {
+        "crossover-\(build)-\(flavor.unixDir)"
     }
 
     static let prefixTemplateFolder = "notproton-template"
+    static let prefixTemplateLock = ".notproton-template.lock"
+
+    // Variant templates are named <slot>+<variant names>.
+    static func isPrefixTemplateName(_ name: String) -> Bool {
+        let slot = name.prefix { $0 != "+" }
+        return slot.wholeMatch(of: #/crossover-[A-Za-z0-9.-]+-(x86_64|aarch64)-unix/#) != nil
+            && (slot.count == name.count || name.dropFirst(slot.count).wholeMatch(of: #/(\+[A-Za-z0-9._-]+)+/#) != nil)
+    }
     static let bridgeCacheFolder = "bridge"
 
     enum Steam {
@@ -108,11 +139,17 @@ enum SupportPaths {
 
         static var compatTools: URL { userData.appending(path: "compatibilitytools.d") }
 
+        // Not notproton*, or remove_unlisted_tools would delete it.
+        static let nativeToolName = "np-native"
+
         static func notprotonTools(in directory: URL = compatTools) -> [URL] {
             let entries = (try? FileManager.default.contentsOfDirectory(
                 at: directory, includingPropertiesForKeys: nil
             )) ?? []
-            return entries.filter { $0.lastPathComponent.hasPrefix("notproton") }
+            return entries.filter {
+                $0.lastPathComponent.hasPrefix("notproton")
+                    || $0.lastPathComponent == nativeToolName
+            }
         }
 
         static var libraryFoldersVDF: URL { userData.appending(path: "steamapps/libraryfolders.vdf") }

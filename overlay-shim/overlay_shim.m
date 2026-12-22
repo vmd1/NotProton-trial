@@ -40,8 +40,6 @@ enum {
 	format_rgba16_float = 115,
 };
 
-// Make room for the overlay to rebuild its pipeline set several times per session.
-#define max_pipelines 32
 #define max_variants 4
 
 struct variant {
@@ -51,7 +49,6 @@ struct variant {
 };
 
 struct pipeline_entry {
-	id state;
 	MTLRenderPipelineDescriptor *descriptor;
 	id<MTLDevice> device;
 	NSUInteger base_format;
@@ -60,13 +57,32 @@ struct pipeline_entry {
 	int unmarked_logged;
 };
 
-static struct pipeline_entry pipelines[max_pipelines];
-static int pipeline_count;
+static const char pipeline_cache_key;
+static const char command_pipelines_key;
+
+// the cache dies with original pipeline
+@interface NPOverlayPipelineCache : NSObject {
+@public
+	struct pipeline_entry entry;
+}
+@end
+
+@implementation NPOverlayPipelineCache
+- (void)dealloc
+{
+	for (int i = 0; i < entry.variant_count; i++)
+		[entry.variants[i].state release];
+	[entry.descriptor release];
+	[entry.device release];
+	[super dealloc];
+}
+@end
 
 #define max_encoders 32
 
 struct encoder_slot {
 	id encoder;
+	id<MTLCommandBuffer> buffer;
 	NSUInteger format;
 };
 
@@ -227,22 +243,34 @@ static Class encoder_class;
 static Class drawable_class;
 static Class mtl4_queue_class;
 
+// Hooking a class twice makes the hook call itself forever.
+static os_unfair_lock stage_lock = OS_UNFAIR_LOCK_INIT;
+
+// Returning 1 leaves stage_lock locked until stage_hooked.
 static int stage_claimed(Class seen, Class *held, const char *stage)
 {
-	if (*held == seen)
+	if (__atomic_load_n((void **)held, __ATOMIC_ACQUIRE) == (void *)seen)
 		return 0;
 
-	if (*held != Nil) {
+	os_unfair_lock_lock(&stage_lock);
+	Class first = *held;
+	if (first == Nil)
+		return 1;
+	os_unfair_lock_unlock(&stage_lock);
+
+	if (first != seen)
 		shim_log("overlay_shim stage_claimed: second %s class %s, first was %s\n",
-		        stage, class_getName(seen), class_getName(*held));
-		return 0;
-	}
-
-	*held = seen;
-	return 1;
+		        stage, class_getName(seen), class_getName(first));
+	return 0;
 }
 
-static void encoder_mark(id encoder, NSUInteger format)
+static void stage_hooked(Class seen, Class *held)
+{
+	__atomic_store_n((void **)held, (void *)seen, __ATOMIC_RELEASE);
+	os_unfair_lock_unlock(&stage_lock);
+}
+
+static void encoder_mark(id encoder, NSUInteger format, id<MTLCommandBuffer> buffer)
 {
 	os_unfair_lock_lock(&encoder_lock);
 	for (int i = 0; i < max_encoders; i++) {
@@ -250,6 +278,7 @@ static void encoder_mark(id encoder, NSUInteger format)
 			continue;
 
 		overlay_encoders[i].encoder = encoder;
+		overlay_encoders[i].buffer = buffer;
 		overlay_encoders[i].format = format;
 		os_unfair_lock_unlock(&encoder_lock);
 		return;
@@ -268,13 +297,14 @@ static void encoder_clear(id encoder)
 	for (int i = 0; i < max_encoders; i++) {
 		if (overlay_encoders[i].encoder == encoder) {
 			overlay_encoders[i].encoder = nil;
+			overlay_encoders[i].buffer = nil;
 			break;
 		}
 	}
 	os_unfair_lock_unlock(&encoder_lock);
 }
 
-static int encoder_format(id encoder, NSUInteger *format)
+static int encoder_format(id encoder, NSUInteger *format, id<MTLCommandBuffer> *buffer)
 {
 	int found = 0;
 
@@ -282,6 +312,7 @@ static int encoder_format(id encoder, NSUInteger *format)
 	for (int i = 0; i < max_encoders; i++) {
 		if (overlay_encoders[i].encoder == encoder) {
 			*format = overlay_encoders[i].format;
+			*buffer = overlay_encoders[i].buffer;
 			found = 1;
 			break;
 		}
@@ -317,7 +348,7 @@ static struct variant *variant_for(struct pipeline_entry *entry, NSUInteger form
 
 	struct variant *slot = &entry->variants[entry->variant_count];
 	slot->format = format;
-	slot->state = [state retain];
+	slot->state = state;
 	slot->logged = 0;
 	entry->variant_count++;
 
@@ -329,28 +360,46 @@ static struct variant *variant_for(struct pipeline_entry *entry, NSUInteger form
 static void record_overlay_pipeline(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor,
                                     id state)
 {
-	for (int i = 0; i < pipeline_count; i++) {
-		if (pipelines[i].state == state)
-			return;
-	}
-
-	if (pipeline_count == max_pipelines) {
-		shim_log("overlay_shim record_overlay_pipeline: table full, %s not tracked\n",
-		        format_name(descriptor.colorAttachments[0].pixelFormat));
+	if (objc_getAssociatedObject(state, &pipeline_cache_key) != nil)
 		return;
-	}
 
-	struct pipeline_entry *entry = &pipelines[pipeline_count];
-	entry->state = [state retain];
+	NPOverlayPipelineCache *cache = [[NPOverlayPipelineCache alloc] init];
+	struct pipeline_entry *entry = &cache->entry;
 	entry->descriptor = [descriptor copy];
 	entry->device = [device retain];
 	entry->base_format = descriptor.colorAttachments[0].pixelFormat;
 	entry->variant_count = 0;
 	entry->unmarked_logged = 0;
-	pipeline_count++;
 
-	shim_log("overlay_shim record_overlay_pipeline: overlay pipeline %d format %s\n",
-	        pipeline_count - 1, format_name(entry->base_format));
+	shim_log("overlay_shim record_overlay_pipeline: overlay pipeline %p format %s\n",
+	        (void *)state, format_name(entry->base_format));
+	objc_setAssociatedObject(state, &pipeline_cache_key, cache, OBJC_ASSOCIATION_RETAIN);
+	[cache release];
+}
+
+// Metal won't retain these for an unretained command buffer.
+static void hold_pipeline(id<MTLCommandBuffer> buffer, id state)
+{
+	if (buffer == nil || buffer.retainedReferences)
+		return;
+
+	@synchronized(buffer) {
+		NSMutableSet *states = objc_getAssociatedObject(buffer, &command_pipelines_key);
+		if (states == nil) {
+			states = [[NSMutableSet alloc] init];
+			objc_setAssociatedObject(buffer, &command_pipelines_key, states, OBJC_ASSOCIATION_RETAIN);
+			[buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+				(void)completed;
+				@synchronized(states) {
+					[states removeAllObjects];
+				}
+			}];
+			[states release];
+		}
+		@synchronized(states) {
+			[states addObject:state];
+		}
+	}
 }
 
 static void ensure_encoder_hooks(id encoder);
@@ -446,7 +495,6 @@ static id hook_command_buffer_unretained(id self, SEL selector)
 
 static id hook_render_encoder(id self, SEL selector, MTLRenderPassDescriptor *descriptor)
 {
-	int overlay_pass = from_overlay(__builtin_return_address(0));
 	id<MTLTexture> attachment = descriptor != nil ? descriptor.colorAttachments[0].texture : nil;
 	id encoder = next_render_encoder(self, selector, descriptor);
 
@@ -460,49 +508,41 @@ static id hook_render_encoder(id self, SEL selector, MTLRenderPassDescriptor *de
 
 	NSUInteger format = attachment.pixelFormat;
 
-	encoder_mark(encoder, format);
-
-	if (!overlay_pass)
-		return encoder;
-	for (int i = 0; i < pipeline_count; i++) {
-		if (pipelines[i].base_format != format)
-			variant_for(&pipelines[i], format);
-	}
+	encoder_mark(encoder, format, self);
 
 	return encoder;
 }
 static void hook_set_pipeline_state(id self, SEL selector, id state)
 {
-	for (int i = 0; i < pipeline_count; i++) {
-		if (pipelines[i].state != state)
-			continue;
-
-		NSUInteger format = 0;
-		if (!encoder_format(self, &format)) {
-			if (!pipelines[i].unmarked_logged) {
-				pipelines[i].unmarked_logged = 1;
-				shim_log(
-				        "overlay_shim hook_set_pipeline_state: pipeline %d %s bound on an "
-				        "unmarked pass, left alone\n",
-				        i, format_name(pipelines[i].base_format));
-			}
-			break;
-		}
-
-		if (format != pipelines[i].base_format) {
-			struct variant *slot = variant_for(&pipelines[i], format);
-			if (slot != NULL) {
-				if (!slot->logged) {
-					slot->logged = 1;
+	NPOverlayPipelineCache *cache = objc_getAssociatedObject(state, &pipeline_cache_key);
+	if (cache != nil) {
+		@synchronized(cache) {
+			struct pipeline_entry *entry = &cache->entry;
+			NSUInteger format = 0;
+			id<MTLCommandBuffer> buffer = nil;
+			if (!encoder_format(self, &format, &buffer)) {
+				if (!entry->unmarked_logged) {
+					entry->unmarked_logged = 1;
 					shim_log(
-					        "overlay_shim hook_set_pipeline_state: pipeline %d %s bound to %s "
-					        "attachment, substituted\n",
-					        i, format_name(pipelines[i].base_format), format_name(format));
+					        "overlay_shim hook_set_pipeline_state: pipeline %p %s bound on an "
+					        "unmarked pass, left alone\n",
+					        (void *)state, format_name(entry->base_format));
 				}
-				state = slot->state;
+			} else if (format != entry->base_format) {
+				struct variant *slot = variant_for(entry, format);
+				if (slot != NULL) {
+					if (!slot->logged) {
+						slot->logged = 1;
+						shim_log(
+						        "overlay_shim hook_set_pipeline_state: pipeline %p %s bound to %s "
+						        "attachment, substituted\n",
+						        (void *)state, format_name(entry->base_format), format_name(format));
+					}
+					state = slot->state;
+					hold_pipeline(buffer, state);
+				}
 			}
 		}
-		break;
 	}
 
 	next_set_pipeline_state(self, selector, state);
@@ -602,88 +642,105 @@ static id hook_new_mtl4_queue(id self, SEL selector)
 
 static void ensure_encoder_hooks(id encoder)
 {
-	if (encoder == nil || !stage_claimed(object_getClass(encoder), &encoder_class, "encoder"))
+	Class seen = object_getClass(encoder);
+
+	if (encoder == nil || !stage_claimed(seen, &encoder_class, "encoder"))
 		return;
 
-	int hooked = interpose(encoder_class, "setRenderPipelineState:", (IMP)hook_set_pipeline_state,
+	int hooked = interpose(seen, "setRenderPipelineState:", (IMP)hook_set_pipeline_state,
 	                       (IMP *)&next_set_pipeline_state);
-	hooked += interpose(encoder_class, "endEncoding", (IMP)hook_end_encoding,
+	hooked += interpose(seen, "endEncoding", (IMP)hook_end_encoding,
 	                    (IMP *)&next_end_encoding);
+	stage_hooked(seen, &encoder_class);
 
 	shim_log("overlay_shim ensure_encoder_hooks: %s hooks=%d\n",
-	        class_getName(encoder_class), hooked);
+	        class_getName(seen), hooked);
 }
 
 static void ensure_command_buffer_hooks(id buffer)
 {
-	if (buffer == nil ||
-	    !stage_claimed(object_getClass(buffer), &command_buffer_class, "command buffer"))
+	Class seen = object_getClass(buffer);
+
+	if (buffer == nil || !stage_claimed(seen, &command_buffer_class, "command buffer"))
 		return;
 
-	int hooked = interpose(command_buffer_class, "renderCommandEncoderWithDescriptor:",
+	int hooked = interpose(seen, "renderCommandEncoderWithDescriptor:",
 	                       (IMP)hook_render_encoder, (IMP *)&next_render_encoder);
+	stage_hooked(seen, &command_buffer_class);
 
 	shim_log("overlay_shim ensure_command_buffer_hooks: %s hooks=%d overlay_commit=%s\n",
-	        class_getName(command_buffer_class), hooked,
-	        class_has_method(command_buffer_class, "steamoverlay_commit") ? "present" : "missing");
+	        class_getName(seen), hooked,
+	        class_has_method(seen, "steamoverlay_commit") ? "present" : "missing");
 }
 
 static void ensure_queue_hooks(id queue)
 {
-	if (queue == nil || !stage_claimed(object_getClass(queue), &queue_class, "queue"))
+	Class seen = object_getClass(queue);
+
+	if (queue == nil || !stage_claimed(seen, &queue_class, "queue"))
 		return;
 
-	int hooked = interpose(queue_class, "commandBuffer", (IMP)hook_command_buffer,
+	int hooked = interpose(seen, "commandBuffer", (IMP)hook_command_buffer,
 	                       (IMP *)&next_command_buffer);
-	hooked += interpose(queue_class, "commandBufferWithUnretainedReferences",
+	hooked += interpose(seen, "commandBufferWithUnretainedReferences",
 	                    (IMP)hook_command_buffer_unretained,
 	                    (IMP *)&next_command_buffer_unretained);
+	stage_hooked(seen, &queue_class);
 
-	shim_log("overlay_shim ensure_queue_hooks: %s hooks=%d\n", class_getName(queue_class),
+	shim_log("overlay_shim ensure_queue_hooks: %s hooks=%d\n", class_getName(seen),
 	        hooked);
 }
 
 static void ensure_drawable_hooks(id drawable)
 {
-	if (drawable == nil || !stage_claimed(object_getClass(drawable), &drawable_class, "drawable"))
+	Class seen = object_getClass(drawable);
+
+	if (drawable == nil || !stage_claimed(seen, &drawable_class, "drawable"))
 		return;
 
-	int hooked = interpose(drawable_class, "present", (IMP)hook_drawable_present,
+	int hooked = interpose(seen, "present", (IMP)hook_drawable_present,
 	                       (IMP *)&next_drawable_present);
-	hooked += interpose(drawable_class, "presentAfterMinimumDuration:",
+	hooked += interpose(seen, "presentAfterMinimumDuration:",
 	                    (IMP)hook_drawable_present_after, (IMP *)&next_drawable_present_after);
+	stage_hooked(seen, &drawable_class);
 
 	shim_log("overlay_shim ensure_drawable_hooks: %s hooks=%d\n",
-	        class_getName(drawable_class), hooked);
+	        class_getName(seen), hooked);
 }
 
 static void ensure_mtl4_queue_hooks(id queue)
 {
-	if (queue == nil || !stage_claimed(object_getClass(queue), &mtl4_queue_class, "mtl4 queue"))
+	Class seen = object_getClass(queue);
+
+	if (queue == nil || !stage_claimed(seen, &mtl4_queue_class, "mtl4 queue"))
 		return;
 
-	int hooked = interpose(mtl4_queue_class, "signalDrawable:", (IMP)hook_signal_drawable,
+	int hooked = interpose(seen, "signalDrawable:", (IMP)hook_signal_drawable,
 	                       (IMP *)&next_signal_drawable);
+	stage_hooked(seen, &mtl4_queue_class);
 
 	shim_log("overlay_shim ensure_mtl4_queue_hooks: %s hooks=%d\n",
-	        class_getName(mtl4_queue_class), hooked);
+	        class_getName(seen), hooked);
 }
 
 static void ensure_device_hooks(id device)
 {
-	if (device == nil || !stage_claimed(object_getClass(device), &device_class, "device"))
+	Class seen = object_getClass(device);
+
+	if (device == nil || !stage_claimed(seen, &device_class, "device"))
 		return;
 
-	int hooked = interpose(device_class, "newRenderPipelineStateWithDescriptor:error:",
+	int hooked = interpose(seen, "newRenderPipelineStateWithDescriptor:error:",
 	                       (IMP)hook_new_pipeline, (IMP *)&next_new_pipeline);
-	hooked += interpose(device_class, "newCommandQueue", (IMP)hook_new_queue,
+	hooked += interpose(seen, "newCommandQueue", (IMP)hook_new_queue,
 	                    (IMP *)&next_new_queue);
-	hooked += interpose(device_class, "newCommandQueueWithMaxCommandBufferCount:",
+	hooked += interpose(seen, "newCommandQueueWithMaxCommandBufferCount:",
 	                    (IMP)hook_new_queue_count, (IMP *)&next_new_queue_count);
-	hooked += interpose(device_class, "newMTL4CommandQueue", (IMP)hook_new_mtl4_queue,
+	hooked += interpose(seen, "newMTL4CommandQueue", (IMP)hook_new_mtl4_queue,
 	                    (IMP *)&next_new_mtl4_queue);
+	stage_hooked(seen, &device_class);
 
-	shim_log("overlay_shim ensure_device_hooks: %s hooks=%d\n", class_getName(device_class),
+	shim_log("overlay_shim ensure_device_hooks: %s hooks=%d\n", class_getName(seen),
 	        hooked);
 }
 
@@ -931,6 +988,73 @@ static void report_renderer_chain(void)
 	        class_has_method(layer, "steamoverlay_nextDrawable") ? "present" : "missing");
 
 	interpose(layer, "nextDrawable", (IMP)hook_next_drawable, (IMP *)&next_layer_drawable);
+}
+
+// Proton drops input while the Steam Overlay is open. Winemac doesn't, that's not acceptable!
+enum {
+	event_left_down = 1,
+	event_left_up = 2,
+	event_right_down = 3,
+	event_right_up = 4,
+	event_mouse_moved = 5,
+	event_left_dragged = 6,
+	event_right_dragged = 7,
+	event_key_down = 10,
+	event_key_up = 11,
+	event_flags_changed = 12,
+	event_scroll_wheel = 22,
+	event_other_down = 25,
+	event_other_up = 26,
+	event_other_dragged = 27,
+};
+
+#define event_bit(type) (1ull << (type))
+
+static const uint64_t overlay_input_mask =
+        event_bit(event_left_down) | event_bit(event_left_up) | event_bit(event_right_down) |
+        event_bit(event_right_up) | event_bit(event_mouse_moved) |
+        event_bit(event_left_dragged) | event_bit(event_right_dragged) |
+        event_bit(event_key_down) | event_bit(event_key_up) | event_bit(event_flags_changed) |
+        event_bit(event_scroll_wheel) | event_bit(event_other_down) | event_bit(event_other_up) |
+        event_bit(event_other_dragged);
+
+static int overlay_active;
+static void (*next_send_event)(id, SEL, id);
+
+static int overlay_blocks(id event)
+{
+	typedef NSUInteger (*event_type_fn)(id, SEL);
+
+	if (!__atomic_load_n(&overlay_active, __ATOMIC_RELAXED) || event == nil)
+		return 0;
+
+	NSUInteger type = ((event_type_fn)objc_msgSend)(event, sel_registerName("type"));
+	return type < 64 && (overlay_input_mask & event_bit(type)) != 0;
+}
+
+static void hook_send_event(id app, SEL selector, id event)
+{
+	if (overlay_blocks(event))
+		return;
+
+	next_send_event(app, selector, event);
+}
+
+// Called by lsteamclient on GameOverlayActivated_t,
+__attribute__((visibility("default"))) void np_overlay_shim_set_active(int active)
+{
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		int hooked = interpose(objc_getClass("WineApplication"), "sendEvent:",
+		                       (IMP)hook_send_event, (IMP *)&next_send_event);
+		shim_log("overlay_shim np_overlay_shim_set_active: sendEvent=%s\n",
+		        hooked ? "hooked" : "missed");
+	});
+
+	__atomic_store_n(&overlay_active, active != 0, __ATOMIC_RELAXED);
+	shim_log("overlay_shim np_overlay_shim_set_active: %s game input\n",
+	        active ? "blocking" : "passing");
 }
 
 // FEX specific stuff

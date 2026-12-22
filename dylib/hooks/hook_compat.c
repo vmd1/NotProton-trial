@@ -2,6 +2,7 @@
 #include "hooks.h"
 #include "../feats/compat.h"
 #include "../feats/compatsvc.h"
+#include "../feats/usershortcuts.h"
 #include "../util/ptr.h"
 #include "../util/log.h"
 #include <stdint.h>
@@ -22,10 +23,18 @@ static void *hook_CCompatManager_Init(void *self, void *arg1) {
     }
     void *ret = orig(self, arg1);
 
-    np_compat_force_enable(self);
+    // Some builds resolve this to a CLoadLocalToolListJob method. self is the job there.
+    static const char once = 0;
+    if (np_log_first_hit(&once, 0))
+        NP_LOG("hook_CCompatManager_Init: called on %s", np_compat_is_manager(self)
+               ? "the manager" : "something other than the manager, flag left alone");
+    if (np_compat_is_manager(self))
+        np_compat_force_enable(self);
 
     return ret;
 }
+
+static void *orig_FindToolForTargetApp = NULL;
 
 static void *orig_CCompatManager_BIsEnabled = NULL;
 typedef bool (*fn_CCompatManager_BIsEnabled)(void *self, uint32_t appid);
@@ -40,6 +49,9 @@ static bool hook_CCompatManager_BIsEnabled(void *self, uint32_t appid) {
     }
     np_compat_force_enable(self);
     np_compat_register_crossover(self);
+    // Steam caches compat on/off per game and only clears it on unmap. "No Compatibility Tool" doesn't unmap
+    if (orig_FindToolForTargetApp && np_compat_resolves_no_tool(self, appid))
+        return false;
     return orig(self, appid);
 }
 
@@ -57,7 +69,6 @@ void np_hooks_compat_set_helpers(uintptr_t yld_register_tool,
     np_compat_set_wildcard_fn(get_wildcard_mapping);
 }
 
-static void *orig_FindToolForTargetApp = NULL;
 typedef void *(*fn_FindToolForTargetApp)(void *self, uint32_t appid);
 
 // An unmapped windows-only app resolves to no tool ("Install on Windows").
@@ -87,6 +98,30 @@ static void *hook_FindToolForTargetApp(void *self, uint32_t appid) {
         NP_DBG("hook_FindToolForTargetApp: appID %u is windows-only, defaulting to CrossOver tool",
                appid);
     return crossover;
+}
+
+static void *orig_WindowsOnlyLookup = NULL;
+// Returns a bool, but the whole register is passed through in case this resolves
+// to the wrong function.
+typedef uint64_t (*fn_WindowsOnlyLookup)(const void *map, const uint32_t *appid,
+                                         const uint8_t *fallback);
+
+static uint64_t hook_WindowsOnlyLookup(const void *map, const uint32_t *appid,
+                                       const uint8_t *fallback) {
+    fn_WindowsOnlyLookup orig = (fn_WindowsOnlyLookup)orig_WindowsOnlyLookup;
+    if (!orig) {
+        static const char once = 0;
+        if (np_log_first_hit(&once, 0))
+            NP_ERR("hook_WindowsOnlyLookup: no original, reporting every key missing");
+        return fallback ? *fallback : 0;
+    }
+    uint64_t found = orig(map, appid, fallback);
+    if ((uint32_t)found || !appid)
+        return found;
+    void *mgr = np_compat_manager();
+    if (!np_compat_is_windows_only_table(mgr, map))
+        return found;
+    return np_usershortcuts_runs_exe(np_compat_user(mgr), *appid);
 }
 
 static void *orig_InternalSpecifyCompatTool = NULL;
@@ -130,6 +165,13 @@ static void instrument_oslist_override_gate(void *address, void *ctx_) {
     uint32_t appid = (tool && np_plausible_ptr(tool))
                      ? *(uint32_t *)(tool + np_compat_tool_off(COMPAT_TOOL_APPID_OFF)) : 0;
     NP_LOG("instrument_oslist_override_gate: appid=%u install platform forced to tool from_oslist", appid);
+}
+
+#define PLATFORM_JOIN_LABEL "CCompatManager::GetValidPlatforms.macos_depot"
+
+static void instrument_platform_join(void *address, void *ctx_) {
+    (void)address;
+    np_compat_platform_join(((np_arm64_ctx_t *)ctx_)->general.x);
 }
 
 //
@@ -204,6 +246,12 @@ static np_patch_entry_t g_hooks[] = {
         .trampoline = &orig_FindToolForTargetApp,
     },
     {
+        .label    = "CCompatManager::WindowsOnlyLookup",
+        .signature = "CCompatManager::WindowsOnlyLookup",
+        .entry    = (void *)hook_WindowsOnlyLookup,
+        .trampoline = &orig_WindowsOnlyLookup,
+    },
+    {
         .label    = "CCompatManager::InternalSpecifyCompatTool",
         .signature = "CCompatManager::InternalSpecifyCompatTool",
         .entry    = (void *)hook_InternalSpecifyCompatTool,
@@ -224,12 +272,26 @@ static np_patch_entry_t g_hooks[] = {
         .mode     = NP_PATCH_PREHOOK,
     },
     {
+        .label    = PLATFORM_JOIN_LABEL,
+        .entry    = (void *)instrument_platform_join,
+        .trampoline = NULL,
+        .mode     = NP_PATCH_PREHOOK,
+        .optional = 1,
+    },
+    {
         .label    = "CAppManager::TerminateProcessByPid",
         .signature = "CAppManager::TerminateProcessByPid",
         .entry    = (void *)hook_TerminateProcessByPid,
         .trampoline = &orig_TerminateProcessByPid,
     },
 };
+
+void np_hooks_compat_bind_platform_join(uintptr_t get_valid_platforms) {
+    uintptr_t join = np_compat_probe_platform_join(get_valid_platforms);
+    for (size_t i = 0; i < sizeof(g_hooks) / sizeof(g_hooks[0]); i++)
+        if (strcmp(g_hooks[i].label, PLATFORM_JOIN_LABEL) == 0)
+            g_hooks[i].address = join;
+}
 
 int np_hooks_compat_count(void) {
     return (int)(sizeof(g_hooks) / sizeof(g_hooks[0]));

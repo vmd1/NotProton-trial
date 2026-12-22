@@ -66,12 +66,15 @@ enum DeploymentContent {
 
     static func acquireInstallationLock(
         in folder: URL = SupportPaths.applicationSupport,
-        steamFolder: URL? = SupportPaths.Steam.app.deletingLastPathComponent()
+        steamFolder: URL? = SupportPaths.Steam.app.deletingLastPathComponent(),
+        waiting: Bool = false,
+        waitTimeout: TimeInterval = 120
     ) throws -> InstallationLock {
-        let own = try lock(folder, required: true)!
+        let deadline = waiting ? ProcessInfo.processInfo.systemUptime + waitTimeout : nil
+        let own = try lock(folder, required: true, deadline: deadline)!
         guard let steamFolder else { return InstallationLock(descriptors: [own]) }
         do {
-            guard let steam = try lock(steamFolder, required: false, unless: own) else {
+            guard let steam = try lock(steamFolder, required: false, unless: own, deadline: deadline) else {
                 return InstallationLock(descriptors: [own])
             }
             return InstallationLock(descriptors: [own, steam])
@@ -86,7 +89,9 @@ enum DeploymentContent {
         return InstallationLock(descriptors: descriptor.map { [$0] } ?? [])
     }
 
-    private static func lock(_ folder: URL, required: Bool, unless held: Int32? = nil) throws -> Int32? {
+    private static func lock(
+        _ folder: URL, required: Bool, unless held: Int32? = nil, deadline: TimeInterval? = nil
+    ) throws -> Int32? {
         let parent = folder.path(percentEncoded: false)
         let fd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (required ? O_NOFOLLOW : 0))
         guard fd >= 0 else {
@@ -100,7 +105,15 @@ enum DeploymentContent {
                 return nil
             }
         }
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+        var locked = flock(fd, LOCK_EX | LOCK_NB) == 0
+        var failure = errno
+        while !locked, let deadline, failure == EWOULDBLOCK || failure == EINTR,
+            ProcessInfo.processInfo.systemUptime < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+            locked = flock(fd, LOCK_EX | LOCK_NB) == 0
+            failure = errno
+        }
+        guard locked else {
             close(fd)
             throw StepFailure(step: SteamInstaller.step, detail: String(localized: "Another installation operation is changing files here. Wait for it to finish."))
         }
@@ -145,15 +158,17 @@ enum DeploymentContent {
 
     static func files(
         payload: InstallPayload.Located, bridgePayload: BridgePayload.Located,
-        app: URL, bridge: URL, signatures: URL, fonts: URL, overlayShim: URL, iconmaker: URL, appinfo: URL,
-        compatTools: URL, tools: [InstalledTool], runners: URL
+        app: URL, bridge: URL, signatures: URL, fonts: URL, overlayShim: URL, pluginHost: URL, iconmaker: URL,
+        appinfo: URL, ownlaunch: URL, compatTools: URL, tools: [InstalledTool], runners: URL
     ) -> [File] {
         var files = [
             File(source: payload.dylib, destination: SupportPaths.Steam.deployedDylib(inBundle: app),
                  name: "notproton.dylib", allowsResigning: true),
             File(source: payload.overlayShim, destination: overlayShim, name: "overlay-shim.dylib"),
+            File(source: payload.pluginHost, destination: pluginHost, name: "plugin-host.dylib"),
             File(source: payload.iconmaker, destination: iconmaker, name: "iconmaker", executable: true),
             File(source: payload.appinfo, destination: appinfo, name: "appinfo", executable: true),
+            File(source: payload.ownlaunch, destination: ownlaunch, name: "ownlaunch", executable: true),
         ]
         files += payload.signatures.map {
             File(source: $0, destination: signatures.appending(path: $0.lastPathComponent),
@@ -176,7 +191,7 @@ enum DeploymentContent {
             let root = SupportPaths.clonedRoot(forBuild: build, runners: runners)
             for builtin in RunnerPatcher.builtins(in: root) {
                 let path = "\(builtin.arch)/\(builtin.name)"
-                if let entry = bridgePayload.sources.first(where: { $0.bridgePaths.contains(path) }) {
+                if let entry = bridgePayload.sources.first(where: { $0.bridgePaths.contains(builtin.source) }) {
                     files.append(File(source: entry.source, destination: root.appending(path: "lib/wine/\(path)"),
                                       name: "crossover-\(build)/\(path)"))
                 }
@@ -194,8 +209,9 @@ enum DeploymentContent {
             let files = files(payload: payload, bridgePayload: bridge, app: SupportPaths.Steam.app,
                               bridge: SupportPaths.bridge, signatures: SupportPaths.signatures,
                               fonts: SupportPaths.fonts,
-                              overlayShim: SupportPaths.overlayShim, iconmaker: SupportPaths.iconmaker,
-                              appinfo: SupportPaths.appinfo, compatTools: SupportPaths.Steam.compatTools,
+                              overlayShim: SupportPaths.overlayShim, pluginHost: SupportPaths.pluginHost,
+                              iconmaker: SupportPaths.iconmaker,
+                              appinfo: SupportPaths.appinfo, ownlaunch: SupportPaths.ownlaunch, compatTools: SupportPaths.Steam.compatTools,
                               tools: CompatToolList.installed(), runners: SupportPaths.runners)
             return try inspect(files: files, bundled: Build(version: version, builtAt: payload.builtAt),
                                installed: readBuild(at: record(beside: SupportPaths.deployedVersion)),

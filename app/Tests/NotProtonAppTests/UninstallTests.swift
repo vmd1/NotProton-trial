@@ -47,6 +47,56 @@ struct UninstallTests {
         }
     }
 
+    @Test("Plugins and their settings outlive the rest of the support folder")
+    func sparesPlugins() throws {
+        let files = FileManager.default
+        let root = try scratchDirectory("uninstall-spare")
+        defer { try? files.removeItem(at: root) }
+        let support = root.appending(path: "notproton")
+        let other = root.appending(path: "caches")
+        for folder in ["plugins/fixes", "variants", "runners/x", "bridge"] {
+            try files.createDirectory(at: support.appending(path: folder), withIntermediateDirectories: true)
+        }
+        try files.createDirectory(at: other.appending(path: "plugins"), withIntermediateDirectories: true)
+        for name in ["dismissed-fixes", "show-all-plugins", "tools", "plugins/fixes/10-fix.conf"] {
+            try "x".write(to: support.appending(path: name), atomically: true, encoding: .utf8)
+        }
+        let sparing = ["plugins", "variants", "dismissed-fixes", "dismissed-marks", "show-all-plugins"].map { support.appending(path: $0) }
+
+        let removed = try Uninstall.remove(
+            legacyCompat: root.appending(path: "none"), compatTools: [], directories: [support, other], sparing: sparing)
+        #expect(removed == ["notproton", "caches"])
+        #expect(try files.contentsOfDirectory(atPath: support.path(percentEncoded: false)).sorted() == ["dismissed-fixes", "plugins", "show-all-plugins", "variants"])
+        #expect(files.fileExists(atPath: support.appending(path: "plugins/fixes/10-fix.conf").path(percentEncoded: false)))
+        #expect(!files.fileExists(atPath: other.path(percentEncoded: false)))
+
+        try files.removeItem(at: support.appending(path: "plugins"))
+        try files.removeItem(at: support.appending(path: "variants"))
+        try files.removeItem(at: support.appending(path: "dismissed-fixes"))
+        try files.removeItem(at: support.appending(path: "show-all-plugins"))
+        _ = try Uninstall.remove(
+            legacyCompat: root.appending(path: "none"), compatTools: [], directories: [support], sparing: sparing)
+        #expect(!files.fileExists(atPath: support.path(percentEncoded: false)))
+    }
+
+    @Test("A support folder that is a link loses only the link")
+    func linkedSupportFolder() throws {
+        let files = FileManager.default
+        let root = try scratchDirectory("uninstall-link")
+        defer { try? files.removeItem(at: root) }
+        let real = root.appending(path: "other-disk/notproton")
+        let support = root.appending(path: "notproton")
+        try files.createDirectory(at: real.appending(path: "plugins"), withIntermediateDirectories: true)
+        try files.createDirectory(at: real.appending(path: "runners"), withIntermediateDirectories: true)
+        try files.createSymbolicLink(at: support, withDestinationURL: real)
+        let sparing = [support.appending(path: "plugins")]
+
+        _ = try Uninstall.remove(
+            legacyCompat: root.appending(path: "none"), compatTools: [], directories: [support], sparing: sparing)
+        #expect((try? files.destinationOfSymbolicLink(atPath: support.path(percentEncoded: false))) == nil)
+        #expect(try files.contentsOfDirectory(atPath: real.path(percentEncoded: false)).sorted() == ["plugins", "runners"])
+    }
+
     private func layout(signable: Bool = true) throws -> Layout {
         let files = FileManager.default
         let root = URL.temporaryDirectory.appending(path: "np-uninstall-\(UUID().uuidString)")
@@ -211,6 +261,7 @@ struct UninstallTests {
         let layout = try layout()
         defer { try? FileManager.default.removeItem(at: layout.root) }
         struct Offline: Error {}
+        let resets = Flag()
 
         let outcome = try await Uninstall.run(
             app: layout.app,
@@ -222,10 +273,12 @@ struct UninstallTests {
             libraries: [],
             modifications: layout.modifications, lockFolder: layout.root,
             repair: { _, _ in throw Offline() },
-            stop: { _, _ in false }
+            resetPermissions: { resets.set(); return false }, stop: { _, _ in false }, runners: layout.root.appending(path: "runners"), runnerIsRunning: { _ in false }
         )
 
         #expect(outcome.restoredValveSignature == false)
+        #expect(resets.value, "detaching re-signed Steam, so its grants were stale even though the restore failed")
+        #expect(outcome.permissionsResetFailed)
 
         let files = FileManager.default
         #expect(!files.fileExists(atPath: layout.support.path(percentEncoded: false)))
@@ -238,6 +291,31 @@ struct UninstallTests {
         #expect(!files.fileExists(atPath: layout.secondTool.path(percentEncoded: false)))
         #expect(files.fileExists(atPath: layout.foreignTool.path(percentEncoded: false)))
         #expect(unpinnedWithoutLosingTheRest(layout.updateBlock))
+    }
+
+    @Test("A running game or Wine tool stops the removal before anything goes")
+    func refusesWhileWineRuns() async throws {
+        let layout = try layout()
+        defer { try? FileManager.default.removeItem(at: layout.root) }
+
+        await #expect(throws: StepFailure.self) {
+            _ = try await Uninstall.run(
+                app: layout.app,
+                innerPlist: layout.innerPlist,
+                updateBlocks: [layout.updateBlock],
+                legacyCompat: layout.legacyCompat,
+                compatTools: layout.compatTools,
+                directories: [layout.support, layout.caches],
+                libraries: [],
+                modifications: layout.modifications, lockFolder: layout.root,
+                repair: { _, _ in },
+                resetPermissions: { true }, stop: { _, _ in false }, runners: layout.root.appending(path: "runners"), runnerIsRunning: { _ in true }
+            )
+        }
+        let files = FileManager.default
+        #expect(files.fileExists(atPath: layout.support.path(percentEncoded: false)))
+        #expect(files.fileExists(atPath: layout.compatTool.path(percentEncoded: false)))
+        #expect(SteamBundle.currentInsert(at: layout.outerPlist) != nil)
     }
 
     @Test("A removal does not install Steam when there is none")
@@ -257,7 +335,7 @@ struct UninstallTests {
             libraries: [],
             modifications: layout.modifications, lockFolder: layout.root,
             repair: { _, _ in repaired.set() },
-            stop: { _, _ in false }
+            resetPermissions: { true }, stop: { _, _ in false }, runners: layout.root.appending(path: "runners"), runnerIsRunning: { _ in false }
         )
 
         #expect(!repaired.value)
@@ -285,7 +363,7 @@ struct UninstallTests {
             libraries: [],
             modifications: layout.modifications, lockFolder: layout.root,
             repair: { _, _ in },
-            stop: { _, _ in false }
+            resetPermissions: { true }, stop: { _, _ in false }, runners: layout.root.appending(path: "runners"), runnerIsRunning: { _ in false }
         )
 
         #expect(outcome.unreachableSteam == [unplugged])
@@ -308,7 +386,7 @@ struct UninstallTests {
             libraries: [],
             modifications: layout.modifications, lockFolder: layout.root,
             repair: { _, _ in },
-            stop: { _, _ in false }
+            resetPermissions: { true }, stop: { _, _ in false }, runners: layout.root.appending(path: "runners"), runnerIsRunning: { _ in false }
         )
 
         #expect(outcome.partialRemoval == nil)
@@ -348,7 +426,7 @@ struct UninstallTests {
             libraries: [],
             modifications: layout.modifications, lockFolder: layout.root,
             repair: { _, _ in throw Offline() },
-            stop: { _, _ in false }
+            resetPermissions: { true }, stop: { _, _ in false }, runners: layout.root.appending(path: "runners"), runnerIsRunning: { _ in false }
         )
 
         #expect(outcome.steamNeedsRedownload)
@@ -384,7 +462,7 @@ struct UninstallTests {
                 try FileManager.default.createDirectory(at: staged, withIntermediateDirectories: true)
                 try Data("2.6G of Steam".utf8).write(to: staged.appending(path: "Steam.app"))
             },
-            stop: { _, _ in false }
+            resetPermissions: { true }, stop: { _, _ in false }, runners: layout.root.appending(path: "runners"), runnerIsRunning: { _ in false }
         )
 
         #expect(outcome.restoredValveSignature)
@@ -413,7 +491,7 @@ struct UninstallTests {
                 report(.checking)
                 report(.replacing)
             },
-            stop: { _, _ in false }
+            resetPermissions: { true }, stop: { _, _ in false }, runners: layout.root.appending(path: "runners"), runnerIsRunning: { _ in false }
         )
 
         let restoring = log.all.compactMap { phase -> RepairPhase? in
@@ -451,7 +529,7 @@ struct UninstallTests {
             legacyCompat: layout.legacyCompat, compatTools: layout.compatTools,
             directories: [layout.support, layout.caches], libraries: [library],
             modifications: layout.modifications, lockFolder: layout.root,
-            repair: { _, _ in }, stop: { _, _ in false })
+            repair: { _, _ in }, resetPermissions: { true }, stop: { _, _ in false }, runners: layout.root.appending(path: "runners"), runnerIsRunning: { _ in false })
 
         for template in templates { #expect(!FileManager.default.fileExists(atPath: template.path)) }
         #expect(try String(contentsOf: unrelated, encoding: .utf8) == "keep")
@@ -487,7 +565,7 @@ struct UninstallTests {
             legacyCompat: layout.legacyCompat, compatTools: layout.compatTools,
             directories: [layout.support, layout.caches], libraries: [ours, foreign, real, empty],
             modifications: layout.modifications, lockFolder: layout.root,
-            repair: { _, _ in }, stop: { _, _ in false })
+            repair: { _, _ in }, resetPermissions: { true }, stop: { _, _ in false }, runners: layout.root.appending(path: "runners"), runnerIsRunning: { _ in false })
 
         #expect((try? files.destinationOfSymbolicLink(atPath: dll(ours).path(percentEncoded: false))) == nil)
         #expect(outcome.removed.filter { $0 == "Steam.dll" }.count == 1)
@@ -506,7 +584,8 @@ struct UninstallTests {
             legacyCompat: layout.legacyCompat, compatTools: layout.compatTools,
             directories: [layout.support, layout.caches], libraries: [],
             modifications: layout.modifications, lockFolder: layout.root,
-            repair: repair, stop: stop)
+            repair: repair, resetPermissions: { true }, stop: stop,
+            runners: layout.root.appending(path: "runners"), runnerIsRunning: { _ in false })
     }
 
     @Test("Removal cleans both tracked copies when the first drive returns")
@@ -703,7 +782,7 @@ struct UninstallTests {
                 legacyCompat: layout.legacyCompat, compatTools: layout.compatTools,
                 directories: [layout.support, layout.caches], libraries: [library],
                 modifications: layout.modifications, lockFolder: layout.root,
-                repair: { _, _ in }, stop: { _, _ in false })
+                repair: { _, _ in }, resetPermissions: { true }, stop: { _, _ in false }, runners: layout.root.appending(path: "runners"), runnerIsRunning: { _ in false })
         }
         #expect(try String(contentsOf: sentinel, encoding: .utf8) == "keep")
     }

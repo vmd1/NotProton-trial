@@ -7,8 +7,10 @@ struct PayloadState: Sendable {
     var present: Int
     var missing: [PayloadEntry]
     var overlayShimPresent: Bool
+    var pluginHostPresent: Bool
     var iconmakerPresent: Bool
     var appinfoPresent: Bool
+    var ownlaunchPresent: Bool
     var signatureDatabase: String?
     var legacyCompatPresent: Int
     var legacyCompatExpected: Int
@@ -19,10 +21,16 @@ struct PayloadState: Sendable {
     }
 
     var missingSteamFiles: [String] {
-        var names = missing(origin: .built).map(\.path)
+        missing(origin: .built).map(\.path) + missingHelpers
+    }
+
+    var missingHelpers: [String] {
+        var names: [String] = []
         if !overlayShimPresent { names.append("overlay-shim.dylib") }
+        if !pluginHostPresent { names.append("plugin-host.dylib") }
         if !iconmakerPresent { names.append("iconmaker") }
         if !appinfoPresent { names.append("appinfo") }
+        if !ownlaunchPresent { names.append("ownlaunch") }
         return names
     }
 
@@ -31,8 +39,8 @@ struct PayloadState: Sendable {
     }
 
     var isEmpty: Bool {
-        present == 0 && !overlayShimPresent && !iconmakerPresent && !appinfoPresent
-            && signatureDatabase == nil
+        present == 0 && !overlayShimPresent && !pluginHostPresent && !iconmakerPresent && !appinfoPresent
+            && !ownlaunchPresent && signatureDatabase == nil
     }
 
     func missing(origin: PayloadOrigin) -> [PayloadEntry] {
@@ -77,8 +85,10 @@ enum PayloadInspector {
             present: expected - missing.count,
             missing: missing,
             overlayShimPresent: fm.fileExists(atPath: SupportPaths.overlayShim.path(percentEncoded: false)),
+            pluginHostPresent: fm.fileExists(atPath: SupportPaths.pluginHost.path(percentEncoded: false)),
             iconmakerPresent: fm.fileExists(atPath: SupportPaths.iconmaker.path(percentEncoded: false)),
             appinfoPresent: fm.fileExists(atPath: SupportPaths.appinfo.path(percentEncoded: false)),
+            ownlaunchPresent: fm.fileExists(atPath: SupportPaths.ownlaunch.path(percentEncoded: false)),
             signatureDatabase: newestSignatureDatabase(),
             legacyCompatPresent: legacyPresent,
             legacyCompatExpected: legacyNames.count,

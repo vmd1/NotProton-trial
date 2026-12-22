@@ -10,14 +10,16 @@ final class PrefixesModel {
 
     private(set) var prefixes: [WinePrefix] = []
     private(set) var usage: [String: PrefixUsage] = [:]
-    private(set) var isLoading = false
+    // A load that finishes in the middle of a rebuild or backup must not end the loading state
+    var isLoading: Bool { listing || working }
+    private var listing = false
+    private var working = false
     private(set) var records: [String: PrefixBuildRecord] = [:]
     private(set) var tools: [InstalledTool] = []
 
     private(set) var stale: Set<String> = []
 
-    // True when no installed compatibility tool matches the version of CrossOver that last
-    // booted the prefix.
+    // True when no installed compatibility tool runs the prefix's arch.
     func isStale(_ prefix: WinePrefix) -> Bool {
         stale.contains(prefix.id)
     }
@@ -52,6 +54,7 @@ final class PrefixesModel {
         case rebuild([WinePrefix], InstalledTool)
         case backUp([WinePrefix])
         case deleteBackups([PrefixBackup])
+        case quitAll
     }
 
     var selectedPrefix: WinePrefix? {
@@ -67,6 +70,8 @@ final class PrefixesModel {
     private let installedTools: @Sendable () -> [InstalledTool]
     private let rebuild: @Sendable (WinePrefix, InstalledTool, Bool) throws -> URL?
     private let makeBackup: @Sendable (WinePrefix) throws -> URL
+    private let launchers: URL
+    private let findRunning: @Sendable ([WinePrefix]) -> [WinePrefix]
 
     init(
         libraries: @escaping @Sendable () -> [SteamLibrary] = { PrefixStore.libraries() },
@@ -76,20 +81,24 @@ final class PrefixesModel {
         },
         makeBackup: @escaping @Sendable (WinePrefix) throws -> URL = {
             try PrefixTools.backUp($0)
-        }
+        },
+        launchers: URL = SupportPaths.launchers,
+        findRunning: @escaping @Sendable ([WinePrefix]) -> [WinePrefix] = { PrefixStore.running($0) }
     ) {
+        self.findRunning = findRunning
         self.libraries = libraries
         self.installedTools = installedTools
         self.rebuild = rebuild
         self.makeBackup = makeBackup
+        self.launchers = launchers
     }
 
     private var loadGeneration = 0
     func load() async {
         loadGeneration += 1
         let run = loadGeneration
-        isLoading = true
-        defer { if run == loadGeneration { isLoading = false } }
+        listing = true
+        defer { if run == loadGeneration { listing = false } }
 
         let roots = libraries()
         let found = await Task.detached { PrefixStore.all(libraries: roots) }.value
@@ -97,7 +106,7 @@ final class PrefixesModel {
         prefixes = found
         usage = usage.filter { id, _ in found.contains { $0.id == id } }
         let listTools = installedTools
-        (tools, records, stale, currentTools) = await Task.detached {
+        let resolved = await Task.detached {
             let tools = listTools()
             var records: [String: PrefixBuildRecord] = [:]
             var stale = Set<String>()
@@ -114,6 +123,7 @@ final class PrefixesModel {
             return (tools, records, stale, current)
         }.value
         guard run == loadGeneration else { return }
+        (tools, records, stale, currentTools) = resolved
         selection = selection.filter { id in found.contains { $0.id == id } }
 
         var kept: [PrefixBackup] = []
@@ -124,14 +134,14 @@ final class PrefixesModel {
         }
         kept.sort { ($0.taken ?? .distantPast) > ($1.taken ?? .distantPast) }
         backups = kept
+        // Sizes fill in as they are measured, so a big library does not hold up the list
+        hasLoaded = true
 
         for prefix in found {
             let measured = await Task.detached { PrefixStore.usage(of: prefix) }.value
             guard run == loadGeneration else { return }
             usage[prefix.id] = measured
         }
-
-        hasLoaded = true
     }
 
     func open(_ tool: WineTool, for prefix: WinePrefix) {
@@ -154,7 +164,8 @@ final class PrefixesModel {
     }
 
     func delete(_ targets: [WinePrefix]) async {
-        await eachInTurn(targets, { try PrefixTools.delete($0) }) { deleted in
+        let launchers = launchers
+        await eachInTurn(targets, { try PrefixTools.delete($0, launchers: launchers) }) { deleted in
             if deleted.count == 1 {
                 return String(localized: "Deleted the prefix for \(deleted[0].prefix.title). Steam will make a new prefix if the game is launched again.")
             }
@@ -193,6 +204,46 @@ final class PrefixesModel {
         }
     }
 
+    private(set) var checkingRunning = false
+
+    private func runningPrefixes() async -> [WinePrefix] {
+        checkingRunning = true
+        defer { checkingRunning = false }
+        let all = prefixes
+        let findRunning = findRunning
+        return await Task.detached { findRunning(all) }.value
+    }
+
+    func requestQuitAll() async {
+        guard !checkingRunning, !isBusy, pendingConfirmation == nil else { return }
+        let previous = outcome
+        forgetOutcome()
+        let found = await runningPrefixes()
+        guard !found.isEmpty else {
+            let nothing = String(localized: "Nothing was running.")
+            if previous == nothing { try? await Task.sleep(for: .milliseconds(250)) }
+            outcome = nothing
+            return
+        }
+        guard !isBusy, pendingConfirmation == nil else { return }
+        pendingConfirmation = .quitAll
+    }
+
+    func quitAll() async {
+        guard !checkingRunning, !isBusy else { return }
+        let running = await runningPrefixes()
+        let tools = tools
+        let done = await eachInTurn(running, { PrefixTools.quit($0, tools: tools) }) { done in
+            let quit = done.filter(\.made)
+            if quit.count == 1 { return String(localized: "Closed \(quit[0].prefix.title).") }
+            guard quit.count > 1 else { return nil }
+            return String(localized: "Closed everything that was running.")
+        }
+        if !done.contains(where: \.made), report == nil {
+            outcome = String(localized: "Nothing was running.")
+        }
+    }
+
     func reveal(_ backup: PrefixBackup) {
         PrefixTools.reveal(at: backup.url)
     }
@@ -205,7 +256,7 @@ final class PrefixesModel {
     func deleteBackups(_ targets: [PrefixBackup]) async {
         guard !targets.isEmpty else { return }
         forgetOutcome()
-        isLoading = true
+        working = true
 
         var cleared: [PrefixBackup] = []
         var refused: [Error] = []
@@ -222,7 +273,7 @@ final class PrefixesModel {
         report = FailureReport(refused)
         let gone = Set(cleared.map(\.id))
         backups.removeAll { gone.contains($0.id) }
-        isLoading = false
+        working = false
         await load()
     }
 
@@ -248,7 +299,7 @@ final class PrefixesModel {
     ) async -> [Step<Made>] {
         guard !targets.isEmpty else { return [] }
         forgetOutcome()
-        isLoading = true
+        working = true
         busy = Set(targets.map(\.id))
 
         var done: [Step<Made>] = []
@@ -267,7 +318,7 @@ final class PrefixesModel {
         report = FailureReport(refused)
 
         busy = []
-        isLoading = false
+        working = false
         await load()
         return done
     }
@@ -295,8 +346,7 @@ final class PrefixesModel {
         }
     }
 
-    func winetricks(_ text: String, in prefix: WinePrefix) async {
-        let verbs = PrefixTools.winetricksVerbs(text)
+    func winetricks(_ verbs: [String], in prefix: WinePrefix) async {
         await eachInTurn([prefix], { try await PrefixTools.winetricks(verbs, in: $0) }) { done in
             guard !done.isEmpty else { return nil }
             return String(localized: "Winetricks ran \(verbs.joined(separator: " ")) in \(prefix.title).")

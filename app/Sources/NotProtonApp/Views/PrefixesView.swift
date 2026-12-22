@@ -8,7 +8,6 @@ struct PrefixesView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var sortOrder = [KeyPathComparator(\PrefixRow.lastUsed, order: .reverse)]
     @State private var winetricksPrefix: WinePrefix?
-    @State private var winetricksVerbs = ""
 
     var body: some View {
         Group {
@@ -59,7 +58,7 @@ struct PrefixesView: View {
                 ToolbarItemGroup(placement: .primaryAction) { strip }
             }
         }
-        .task { if model.prefixes.isEmpty { await model.load() } }
+        .task { await model.load() }
         .confirmationDialog(
             PrefixPrompt.deleteTitle(deleting),
             isPresented: asking(.delete),
@@ -106,29 +105,27 @@ struct PrefixesView: View {
         } message: {
             Text(PrefixPrompt.backUpMessage(backingUp))
         }
-        .alert(
-            "Winetricks",
-            isPresented: Binding(
-                get: { winetricksPrefix != nil },
-                set: { if !$0 { winetricksPrefix = nil } }
-            ),
-            presenting: winetricksPrefix
-        ) { prefix in
-            TextField("vcrun2022 corefonts", text: $winetricksVerbs)
-            Button("Install") {
-                let verbs = winetricksVerbs
-                Task { await model.winetricks(verbs, in: prefix) }
+        .confirmationDialog(
+            String(localized: "Quit All Running Applications?"),
+            isPresented: asking(.quitAll),
+            titleVisibility: .visible
+        ) {
+            Button(String(localized: "Quit All Running Applications"), role: .destructive) {
+                model.pendingConfirmation = nil
+                Task { await model.quitAll() }
             }
-            .keyboardShortcut(.defaultAction)
-            .disabled(PrefixTools.winetricksVerbs(winetricksVerbs).isEmpty)
-            Button("Cancel", role: .cancel) {}
-        } message: { prefix in
-            Text("Enter the Winetricks verbs to install in \(prefix.title), separated by spaces.")
+            Button("Cancel", role: .cancel) { model.pendingConfirmation = nil }
+                .keyboardShortcut(.defaultAction)
+        } message: {
+            Text("Any unsaved progress in the game will be lost.")
+        }
+        .sheet(item: $winetricksPrefix) { prefix in
+            WinetricksView(prefix: prefix)
         }
     }
 
     private enum Question {
-        case delete, rebuild, backUp
+        case delete, rebuild, backUp, quitAll
     }
 
     private var deleting: [WinePrefix] {
@@ -156,6 +153,7 @@ struct PrefixesView: View {
         case (.delete, .delete): true
         case (.rebuild, .rebuild(_, _)): true
         case (.backUp, .backUp): true
+        case (.quitAll, .quitAll): true
         default: false
         }
     }
@@ -185,6 +183,12 @@ struct PrefixesView: View {
         .disabled(model.selectedPrefix == nil)
         .help("Show the selected prefix in the Finder.")
 
+        Button(String(localized: "Quit All Running Applications"), systemImage: "xmark.octagon") {
+            Task { await model.requestQuitAll() }
+        }
+        .disabled(model.isBusy || model.isLoading || model.checkingRunning)
+        .help("Close everything running in Wine.")
+
         Button("Refresh", systemImage: "arrow.clockwise") {
             Task { await model.load() }
         }
@@ -210,7 +214,7 @@ struct PrefixesView: View {
 
     private var gameWidth: CGFloat {
         let widths = model.prefixes.map { prefix -> CGFloat in
-            var width = TextWidth.of(prefix.title)
+            var width = min(TextWidth.of(prefix.title), TextWidth.maxTitle)
             if model.isStale(prefix) { width += 22 }
             if prefix.name == nil {
                 width += TextWidth.of(String(localized: "No longer installed"), size: NSFont.smallSystemFontSize) + 6
@@ -267,11 +271,12 @@ struct PrefixesView: View {
                         .disabled(model.isBusy || model.tools.isEmpty)
                         .accessibilityLabel("Needs rebuilding")
                     }
-                    Text(prefix.title).help(prefix.title)
+                    Text(prefix.title).lineLimit(1).help(prefix.title)
                     if prefix.name == nil {
                         Text("No longer installed")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .fixedSize()
                     }
                     if model.busy.contains(prefix.id) {
                         ProgressView().controlSize(.small)

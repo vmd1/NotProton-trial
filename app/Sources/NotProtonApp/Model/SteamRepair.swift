@@ -34,6 +34,7 @@ struct RepairOutcome: Sendable {
     let clearedInnerInsert: Bool
     let removedUpdateBlocks: [String]
     let removedStaleBackup: Bool
+    var permissionsResetFailed = false
 }
 
 enum SteamRepair {
@@ -55,6 +56,7 @@ enum SteamRepair {
             try SteamBundle.stopClient(app: app, step: String(localized: "Repair Steam"), onStopping: onStopping)
         },
         register: SteamInstaller.BundleRegistrar = { SteamBundle.register($0) },
+        resetPermissions: () -> Bool = { SteamBundle.resetPermissions() },
         report: @escaping @Sendable (RepairPhase) -> Void = { _ in }
     ) async throws -> RepairOutcome {
         let manifest = try suppliedManifest ?? ValvePackageManifest.bundled()
@@ -74,7 +76,10 @@ enum SteamRepair {
 
         try modifications.prepare()
         report(.replacing)
-        try replace(app, with: staged)
+        var resetFailed = false
+        try SteamBundle.resettingPermissions(of: app, reset: resetPermissions, failed: &resetFailed) {
+            try replace(app, with: staged)
+        }
 
         try verifyValveSignature(app)
         let plist = app.appending(path: "Contents/Info.plist")
@@ -105,7 +110,8 @@ enum SteamRepair {
             bundleVersion: version(of: app),
             clearedInnerInsert: clearedInner,
             removedUpdateBlocks: removed,
-            removedStaleBackup: removedBackup
+            removedStaleBackup: removedBackup,
+            permissionsResetFailed: resetFailed
         )
     }
 
@@ -183,7 +189,10 @@ enum SteamRepair {
         }
     }
 
-    static func replace(_ app: URL, with staged: URL) throws {
+    static func replace(
+        _ app: URL, with staged: URL,
+        verify: (URL) throws -> Void = verifyValveSignature
+    ) throws {
         let files = FileManager.default
         try WriteRefused.catching(app) {
             var staged = staged
@@ -192,6 +201,7 @@ enum SteamRepair {
                 let copy = folder.appending(path: ".\(app.lastPathComponent).\(UUID().uuidString)")
                 do {
                     try files.copyItem(at: staged, to: copy)
+                    try verify(copy)
                 } catch {
                     try? files.removeItem(at: copy)
                     throw error

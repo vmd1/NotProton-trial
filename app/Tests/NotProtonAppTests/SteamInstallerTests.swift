@@ -36,12 +36,14 @@ struct SteamInstallerTests {
 
         let shim = root.appending(path: "overlay-shim.dylib")
         try FileManager.default.copyItem(at: dylib, to: shim)
+        try FileManager.default.copyItem(at: dylib, to: root.appending(path: "plugin-host.dylib"))
 
         let iconmaker = root.appending(path: "iconmaker")
         try FileManager.default.copyItem(at: dylib, to: iconmaker)
 
         let appinfo = root.appending(path: "appinfo")
         try FileManager.default.copyItem(at: dylib, to: appinfo)
+        try FileManager.default.copyItem(at: dylib, to: root.appending(path: "ownlaunch"))
         try Data("#!/bin/sh\nexit 0\n".utf8).write(to: root.appending(path: "run"))
         try Data("100\n".utf8).write(to: root.appending(path: "build-time"))
 
@@ -66,8 +68,10 @@ struct SteamInstallerTests {
         var signatures: URL { support.appending(path: "signatures/macos.arm64") }
         var fonts: URL { support.appending(path: "fonts") }
         var overlayShim: URL { support.appending(path: "overlay-shim.dylib") }
+        var pluginHost: URL { support.appending(path: "plugin-host.dylib") }
         var iconmaker: URL { support.appending(path: "iconmaker") }
         var appinfo: URL { support.appending(path: "appinfo") }
+        var ownlaunch: URL { support.appending(path: "ownlaunch") }
         var deployedVersion: URL { support.appending(path: "dylib.version") }
         var backups: URL { support.appending(path: "backups") }
         var bridge: URL { support.appending(path: "bridge") }
@@ -93,8 +97,8 @@ struct SteamInstallerTests {
         func register(_ url: URL) { lock.lock(); registered.append(url); lock.unlock() }
         var registrations: [URL] { lock.lock(); defer { lock.unlock() }; return registered }
         private var resets = 0
-        func resetInputAccess() { lock.lock(); resets += 1; lock.unlock() }
-        var inputAccessResets: Int { lock.lock(); defer { lock.unlock() }; return resets }
+        func resetPermissions() -> Bool { lock.lock(); resets += 1; lock.unlock(); return true }
+        var permissionResets: Int { lock.lock(); defer { lock.unlock() }; return resets }
     }
 
     private func install(
@@ -114,8 +118,10 @@ struct SteamInstallerTests {
             signatures: fixture.signatures,
             fonts: fixture.fonts,
             overlayShim: fixture.overlayShim,
+            pluginHost: fixture.pluginHost,
             iconmaker: fixture.iconmaker,
             appinfo: fixture.appinfo,
+            ownlaunch: fixture.ownlaunch,
             deployedVersion: fixture.deployedVersion,
             backups: fixture.backups,
             compatTools: fixture.work.appending(path: "compatibilitytools.d"),
@@ -126,7 +132,7 @@ struct SteamInstallerTests {
             patchRunner: { _, _, _ in },
             stopClient: { _, onStopping in if stopped { onStopping() }; return stopped },
             register: { calls.register($0) },
-            resetInputAccess: { calls.resetInputAccess() }
+            resetPermissions: { calls.resetPermissions() }
         )
         if recordBuild {
             try SteamInstaller.finish(outcome, deployedVersion: fixture.deployedVersion, isCurrent: { _ in true })
@@ -147,13 +153,15 @@ struct SteamInstallerTests {
         #expect(outcome.signatureDatabases == 2)
         #expect(outcome.backedUpPlist)
         #expect(!outcome.stoppedClient)
-        #expect(calls.inputAccessResets == 1)
+        #expect(calls.permissionResets == 1)
 
         let files = FileManager.default
         #expect(files.fileExists(atPath: fixture.deployedDylib.path(percentEncoded: false)))
         #expect(files.fileExists(atPath: fixture.overlayShim.path(percentEncoded: false)))
+        #expect(files.fileExists(atPath: fixture.pluginHost.path(percentEncoded: false)))
         #expect(files.fileExists(atPath: fixture.iconmaker.path(percentEncoded: false)))
         #expect(files.fileExists(atPath: fixture.appinfo.path(percentEncoded: false)))
+        #expect(files.fileExists(atPath: fixture.ownlaunch.path(percentEncoded: false)))
         #expect(
             try String(contentsOf: fixture.deployedVersion, encoding: .utf8)
                 .trimmingCharacters(in: .whitespacesAndNewlines) == "9.9.9-test"
@@ -239,6 +247,20 @@ struct SteamInstallerTests {
         #expect(left.contains("com.notproton.keep"))
     }
 
+    @Test("Our own dylib at a bundle's old location does not stop the install")
+    func acceptsOwnInsertFromMovedBundle() throws {
+        let work = try scratchDirectory("moved")
+        defer { try? FileManager.default.removeItem(at: work) }
+        let plist = work.appending(path: "Info.plist")
+        let old = "/Applications/Steam.app/Contents/MacOS/notproton.dylib"
+        let data = try PropertyListSerialization.data(
+            fromPropertyList: [SteamBundle.environmentKey: [SteamBundle.insertKey: old]], format: .xml, options: 0)
+        try data.write(to: plist)
+
+        try SteamInstaller.assertInsertIsDeployedOrAbsent(
+            at: plist, dylib: URL(filePath: "/Volumes/Games/Steam.app/Contents/MacOS/notproton.dylib"))
+    }
+
     @Test("An insert belonging to something else stops the install and is left alone")
     func refusesForeignInsert() async throws {
         let work = try scratchDirectory("install")
@@ -308,6 +330,42 @@ struct SteamInstallerTests {
         #expect(SteamBundle.currentInsert(at: fixture.plist) == nil)
         #expect(!FileManager.default.fileExists(atPath: DeploymentContent.record(beside: fixture.deployedVersion).path))
         #expect(!FileManager.default.fileExists(atPath: fixture.deployedVersion.path))
+    }
+
+    @Test("An Intel-only Steam in a folder this account can't change is flagged")
+    func warnsWhenSteamCannotUpdate() async throws {
+        let work = try scratchDirectory("install")
+        let fixture = try await self.fixture(into: work)
+        let folder = fixture.app.deletingLastPathComponent().path(percentEncoded: false)
+        defer {
+            chmod(folder, 0o755)
+            try? FileManager.default.removeItem(at: work)
+        }
+
+        let source = work.appending(path: "intel.c")
+        try Data("int main(void) { return 0; }\n".utf8).write(to: source)
+        let client = fixture.app.appending(path: "Contents/MacOS/steam_osx")
+        try FileManager.default.removeItem(at: client)
+        try Shell.check("/usr/bin/clang", [
+            "-arch", "x86_64", "-o", client.path(percentEncoded: false), source.path(percentEncoded: false),
+        ])
+
+        #expect(!SteamBundle.cannotUpdate(fixture.app), "Steam can still update itself from a folder this account can write")
+        #expect(chmod(folder, 0o555) == 0)
+        #expect(SteamBundle.cannotUpdate(fixture.app))
+    }
+
+    @Test("A universal Steam in a folder this account can't change is not flagged")
+    func universalSteamIsNotWarned() async throws {
+        let work = try scratchDirectory("install")
+        let fixture = try await self.fixture(into: work)
+        let folder = fixture.app.deletingLastPathComponent().path(percentEncoded: false)
+        defer {
+            chmod(folder, 0o755)
+            try? FileManager.default.removeItem(at: work)
+        }
+        #expect(chmod(folder, 0o555) == 0)
+        #expect(!SteamBundle.cannotUpdate(fixture.app))
     }
 
     @Test("The plist backup records the state before the first install only")
@@ -427,7 +485,7 @@ struct SteamInstallerTests {
         let outcome = try install(fixture, calls: calls, stopped: true)
 
         #expect(!outcome.stoppedClient, "Steam was stopped for an install that changed nothing")
-        #expect(calls.inputAccessResets == 0)
+        #expect(calls.permissionResets == 0)
         #expect(!outcome.backedUpPlist)
         #expect(outcome.signatureDatabases == 2)
 
@@ -439,6 +497,7 @@ struct SteamInstallerTests {
         #expect(files.fileExists(atPath: fixture.overlayShim.path(percentEncoded: false)))
         #expect(files.fileExists(atPath: fixture.iconmaker.path(percentEncoded: false)))
         #expect(files.fileExists(atPath: fixture.appinfo.path(percentEncoded: false)))
+        #expect(files.fileExists(atPath: fixture.ownlaunch.path(percentEncoded: false)))
         #expect(
             try files.contentsOfDirectory(atPath: fixture.signatures.path(percentEncoded: false))
                 .sorted() == ["1788400362.json", "1788652215.json"]
@@ -466,6 +525,28 @@ struct SteamInstallerTests {
         )
 
         try Data("a different build".utf8).write(to: fixture.deployedDylib)
+
+        #expect(
+            try SteamInstaller.needsPatching(
+                plist: fixture.plist,
+                dylib: fixture.deployedDylib,
+                shipping: fixture.payload.dylib,
+                app: fixture.app
+            )
+        )
+    }
+
+    @Test("A Steam whose seal was broken after the insert landed is patched again")
+    func brokenSealIsPatched() async throws {
+        let work = try scratchDirectory("install")
+        defer { try? FileManager.default.removeItem(at: work) }
+        let fixture = try await self.fixture(into: work)
+
+        _ = try install(fixture)
+        let resource = fixture.app.appending(path: "Contents/Resources/notproton-seal-test")
+        try FileManager.default.createDirectory(
+            at: resource.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("unsealed".utf8).write(to: resource)
 
         #expect(
             try SteamInstaller.needsPatching(
@@ -606,8 +687,9 @@ struct SteamInstallerTests {
         let bridge = try BridgePayload.locate()
         let files = DeploymentContent.files(payload: fixture.payload, bridgePayload: bridge, app: fixture.app,
                                             bridge: fixture.bridge, signatures: fixture.signatures,
-                                            fonts: fixture.fonts, overlayShim: fixture.overlayShim, iconmaker: fixture.iconmaker,
-                                            appinfo: fixture.appinfo, compatTools: work.appending(path: "compatibilitytools.d"),
+                                            fonts: fixture.fonts, overlayShim: fixture.overlayShim, pluginHost: fixture.pluginHost,
+                                            iconmaker: fixture.iconmaker,
+                                            appinfo: fixture.appinfo, ownlaunch: fixture.ownlaunch, compatTools: work.appending(path: "compatibilitytools.d"),
                                             tools: tools, runners: runners)
         #expect(try files.allSatisfy { try $0.matches() })
     }

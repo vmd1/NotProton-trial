@@ -65,6 +65,23 @@ struct TemplateCleanupTests {
         }
     }
 
+    @Test("A variant's template stays with its build and goes with it")
+    func variantTemplateFollowsBuild() throws {
+        let layout = try Layout()
+        defer { try? FileManager.default.removeItem(at: layout.root) }
+        let variant = layout.folder.appending(path: layout.template.lastPathComponent + "+dxmt-mine+other")
+        let stray = layout.folder.appending(path: layout.template.lastPathComponent + "+bad name")
+        try FileManager.default.createDirectory(at: variant.appending(path: "pfx"), withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: stray)
+
+        #expect(RunnerInstaller.removePrefixTemplates(keeping: ["26.3.0.39832"], libraries: [layout.library]).isEmpty)
+        #expect(FileManager.default.fileExists(atPath: variant.path))
+
+        #expect(RunnerInstaller.removePrefixTemplates(keeping: [], libraries: [layout.library]).isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: variant.path))
+        #expect(FileManager.default.fileExists(atPath: stray.path))
+    }
+
     @Test("The drive's bridge copy stays while any build is set up and goes with the last")
     func bridgeCacheGoesWithLastBuild() throws {
         let layout = try Layout()
@@ -293,6 +310,61 @@ struct TemplateCleanupTests {
         #expect(try #require(sizes[.rosetta]) < 2 << 20)
     }
 
+    @MainActor
+    @Test("Refresh keeps a reinstalling build's templates while the installation lock is held")
+    func refreshDuringRunnerReplacement() async throws {
+        let layout = try Layout()
+        defer { try? FileManager.default.removeItem(at: layout.root) }
+        let fm = FileManager.default
+        let replacing = "27.0.0.41069-fex"
+        let other = "27.0.0.41073-fex"
+        for build in [replacing, other] {
+            try fm.createDirectory(
+                at: SupportPaths.clonedRoot(forBuild: build, runners: layout.runners).appending(path: "lib/wine"),
+                withIntermediateDirectories: true)
+            for template in SupportPaths.prefixTemplates(forBuild: build, in: layout.library) {
+                try fm.createDirectory(at: template, withIntermediateDirectories: true)
+                try Data(repeating: 7, count: 65536).write(to: template.appending(path: "system.reg"))
+            }
+        }
+        let target = SupportPaths.runnerRoot(forBuild: replacing, runners: layout.runners)
+        let staging = layout.runners.appending(path: ".crossover-\(replacing).new")
+        let lock = try DeploymentContent.acquireInstallationLock(in: layout.root, steamFolder: nil)
+        var held = true
+        defer { if held { lock.release() } }
+        try fm.moveItem(at: target, to: staging)
+        let status = SystemStatus()
+
+        await status.refreshRunnerStorage(runners: layout.runners, libraries: [layout.library],
+            acquireInstallationLock: {
+                try DeploymentContent.acquireInstallationLock(in: layout.root, steamFolder: nil)
+            })
+
+        #expect(status.templateCleanupFailure == nil)
+        #expect(status.runnerSizes[other] != nil)
+        for flavor in CompatTool.Flavor.allCases {
+            #expect(fm.fileExists(atPath: SupportPaths.prefixTemplate(
+                forBuild: replacing, flavor: flavor, in: layout.library).path))
+            #expect(try #require(status.templateSizes[other]?[flavor]) >= 65536)
+        }
+
+        try fm.moveItem(at: staging, to: target)
+        lock.release()
+        held = false
+        await status.refreshRunnerStorage(runners: layout.runners, libraries: [layout.library],
+            acquireInstallationLock: {
+                try DeploymentContent.acquireInstallationLock(in: layout.root, steamFolder: nil)
+            })
+
+        #expect(status.templateCleanupFailure == nil)
+        #expect(!fm.fileExists(atPath: layout.template.path))
+        for build in [replacing, other] {
+            for flavor in CompatTool.Flavor.allCases {
+                #expect(try #require(status.templateSizes[build]?[flavor]) >= 65536)
+            }
+        }
+    }
+
     @Test("The size line names each tool's templates only when a build has more than one tool")
     func sizeTextNamesTools() {
         func labels(_ templates: [CompatTool.Flavor: Int64], _ flavors: [CompatTool.Flavor]) -> [String] {
@@ -301,8 +373,8 @@ struct TemplateCleanupTests {
                 .map { $0.components(separatedBy: " ").dropLast(2).joined(separator: " ") }
         }
         #expect(labels([.fex: 871_000_000, .rosetta: 417_000_000], [.fex, .rosetta])
-                == ["Runner", "FEX templates", "Rosetta templates"])
-        #expect(labels([.fex: 871_000_000, .rosetta: 0], [.fex, .rosetta]) == ["Runner", "FEX templates"])
+                == ["Runner", "ARM64 templates", "Rosetta templates"])
+        #expect(labels([.fex: 871_000_000, .rosetta: 0], [.fex, .rosetta]) == ["Runner", "ARM64 templates"])
         #expect(labels([.rosetta: 371_000_000], [.rosetta]) == ["Runner", "Templates"])
         #expect(labels([:], [.rosetta]) == ["Runner"])
     }

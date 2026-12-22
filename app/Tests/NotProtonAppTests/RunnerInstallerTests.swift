@@ -101,6 +101,41 @@ struct RunnerInstallerTests {
         ))
     }
 
+    @Test("Cloning places CrossOver's Dock icon mask where Wine looks for it and refreshes it")
+    func clonePlacesIconMask() throws {
+        let runners = try makeRunners()
+        defer { try? FileManager.default.removeItem(at: runners) }
+        let (install, build) = try makeSupportedInstall(in: runners.appending(path: "src"))
+        let resources = install.bundle.appending(path: "Contents/Resources")
+        try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+        try Data("mask".utf8).write(to: resources.appending(path: RunnerInstaller.iconMask))
+
+        _ = try RunnerInstaller.clone(from: install, runners: runners)
+
+        let cxRoot = SupportPaths.clonedRoot(forBuild: build.id, runners: runners)
+        let looked = cxRoot.deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "Resources/\(RunnerInstaller.iconMask)")
+        #expect(try Data(contentsOf: looked) == Data("mask".utf8))
+
+        try Data("newer mask".utf8).write(to: resources.appending(path: RunnerInstaller.iconMask))
+        _ = try RunnerInstaller.clone(from: install, runners: runners)
+        #expect(try Data(contentsOf: looked) == Data("newer mask".utf8))
+    }
+
+    @Test("A CrossOver without the mask still clones and leaves no Resources folder")
+    func cloneWithoutIconMask() throws {
+        let runners = try makeRunners()
+        defer { try? FileManager.default.removeItem(at: runners) }
+        let (install, build) = try makeSupportedInstall(in: runners.appending(path: "src"))
+
+        _ = try RunnerInstaller.clone(from: install, runners: runners)
+
+        #expect(RunnerInstaller.hasClone(forBuild: build.id, runners: runners))
+        #expect(!FileManager.default.fileExists(
+            atPath: runners.appending(path: "Resources").path(percentEncoded: false)
+        ))
+    }
+
     @Test("Cloning another build leaves the first clone in place")
     func cloneKeepsOtherBuilds() throws {
         let runners = try makeRunners()
@@ -200,6 +235,81 @@ struct RunnerInstallerTests {
             files.fileExists(atPath: payload.path(percentEncoded: false)),
             "a recopy that failed destroyed the working clone"
         )
+    }
+
+    // A folder inside the old clone that cannot be emptied makes deleting it fail part way.
+    // The old clone used to be deleted in place, so that failure left a half deleted runner.
+    @Test("A recopy over a clone that cannot be fully deleted still installs the new copy")
+    func recopyMovesOldCloneAside() throws {
+        let runners = try makeRunners()
+        let (install, build) = try makeSupportedInstall(in: runners)
+        _ = try RunnerInstaller.clone(from: install, runners: runners)
+
+        let files = FileManager.default
+        let locked = SupportPaths.clonedRoot(forBuild: build.id, runners: runners).appending(path: "locked")
+        try files.createDirectory(at: locked, withIntermediateDirectories: true)
+        try Data("kept".utf8).write(to: locked.appending(path: "file"))
+        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: locked.path(percentEncoded: false))
+        defer {
+            let entries = (try? files.subpathsOfDirectory(atPath: runners.path(percentEncoded: false))) ?? []
+            for entry in entries where entry.hasSuffix("locked") {
+                try? files.setAttributes(
+                    [.posixPermissions: 0o700], ofItemAtPath: runners.appending(path: entry).path(percentEncoded: false))
+            }
+            try? files.removeItem(at: runners)
+        }
+
+        _ = try RunnerInstaller.clone(from: install, replacingExisting: true, runners: runners)
+
+        let root = SupportPaths.clonedRoot(forBuild: build.id, runners: runners)
+        #expect(files.fileExists(atPath: root.appending(path: "lib/wine").path(percentEncoded: false)))
+        #expect(!files.fileExists(atPath: root.appending(path: "locked").path(percentEncoded: false)))
+
+        // The old copy that would not delete is still parked. It must not block the next repair.
+        _ = try RunnerInstaller.clone(from: install, replacingExisting: true, runners: runners)
+        #expect(files.fileExists(atPath: root.appending(path: "lib/wine").path(percentEncoded: false)))
+        #expect(RunnerStore.clonedBuilds(in: runners) == [build.id])
+    }
+
+    @Test("A rejected replacement keeps the installed runner", arguments: [false, true])
+    func rejectedReplacementKeepsInstalledRunner(missing: Bool) throws {
+        let runners = try makeRunners()
+        defer { try? FileManager.default.removeItem(at: runners) }
+        let (install, build) = try makeSupportedInstall(in: runners)
+        _ = try RunnerInstaller.clone(from: install, runners: runners)
+        let relative = "lib/wine/x86_64-windows/ntdll.dll"
+        let installed = SupportPaths.clonedRoot(forBuild: build.id, runners: runners)
+        let original = try Data(contentsOf: installed.appending(path: relative))
+        let source = install.crossOverRoot.appending(path: relative)
+        if missing {
+            try FileManager.default.removeItem(at: source)
+        } else {
+            try Data("damaged DLL".utf8).write(to: source)
+        }
+
+        #expect(throws: StepFailure.self) {
+            try RunnerInstaller.clone(from: install, replacingExisting: true, runners: runners)
+        }
+        #expect(try Data(contentsOf: installed.appending(path: relative)) == original)
+        try RunnerInstaller.verifyClone(build: build, root: installed)
+        #expect(!FileManager.default.fileExists(atPath:
+            runners.appending(path: ".crossover-\(build.id).new").path(percentEncoded: false)))
+    }
+
+    @Test("A rejected first copy is not left installed")
+    func rejectedFirstCopyIsNotInstalled() throws {
+        let runners = try makeRunners()
+        defer { try? FileManager.default.removeItem(at: runners) }
+        let (install, build) = try makeSupportedInstall(in: runners)
+        try Data("damaged DLL".utf8).write(to:
+            install.crossOverRoot.appending(path: "lib/wine/x86_64-windows/ntdll.dll"))
+
+        #expect(throws: StepFailure.self) {
+            try RunnerInstaller.clone(from: install, runners: runners)
+        }
+        #expect(!RunnerInstaller.hasClone(forBuild: build.id, runners: runners))
+        #expect(!FileManager.default.fileExists(atPath:
+            runners.appending(path: ".crossover-\(build.id).new").path(percentEncoded: false)))
     }
 
     @Test("The state reader agrees with what was just written")

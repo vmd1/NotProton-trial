@@ -146,14 +146,18 @@ struct SteamRepairTests {
                                               legacyRecord: support.appending(path: "install-build.json"))
         try FileManager.default.createDirectory(at: drive, withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: stock, to: app)
+        try Shell.check("/usr/bin/codesign", ["-f", "-s", "-", app.path(percentEncoded: false)])
         try Data("patched".utf8).write(to: SupportPaths.Steam.deployedDylib(inBundle: app))
         try modifications.mark(app)
 
+        var resets = 0
         _ = try await SteamRepair.run(
             app: app, innerPlist: work.appending(path: "inner.plist"), updateBlocks: [],
             backups: support.appending(path: "backups"), downloads: try isolatedValveDownloads(in: work),
-            modifications: modifications, stopClient: { _, _ in false }, register: { _ in })
+            modifications: modifications, stopClient: { _, _ in false }, register: { _ in },
+            resetPermissions: { resets += 1; return true })
 
+        #expect(resets == 1, "the ad-hoc launcher's grants don't apply to Valve's")
         #expect(try modifications.paths().isEmpty)
         try FileManager.default.moveItem(at: drive, to: work.appending(path: "disconnected"))
         let result = try await Uninstall.run(
@@ -161,7 +165,7 @@ struct SteamRepairTests {
             legacyCompat: work.appending(path: "legacycompat"), compatTools: [],
             directories: [support], libraries: [], modifications: modifications, lockFolder: work,
             repair: { _, _ in Issue.record("A disconnected repaired copy needs no repair") },
-            stop: { _, _ in false })
+            resetPermissions: { true }, stop: { _, _ in false })
 
         #expect(result.partialRemoval == nil)
         #expect(!result.steamNeedsRedownload)
@@ -285,6 +289,42 @@ struct SteamRepairTests {
         try SteamRepair.replace(destination, with: staged)
 
         #expect(throws: Never.self) { try SteamRepair.verifyValveSignature(destination) }
+    }
+
+    @Test("A copy onto another volume is checked before it replaces Steam")
+    func crossVolumeCopyIsCheckedFirst() throws {
+        let work = try scratchDirectory("repair")
+        defer { try? FileManager.default.removeItem(at: work) }
+        let image = work.appending(path: "other.dmg").path(percentEncoded: false)
+        let mount = work.appending(path: "other")
+        try #require(Shell.run("/usr/bin/hdiutil", [
+            "create", "-quiet", "-size", "8m", "-fs", "HFS+", "-volname", "np-repair-test", image,
+        ]).succeeded)
+        try #require(Shell.run("/usr/bin/hdiutil", [
+            "attach", "-quiet", "-nobrowse", "-mountpoint", mount.path(percentEncoded: false), image,
+        ]).succeeded)
+        defer { _ = try? Shell.run("/usr/bin/hdiutil", ["detach", "-force", mount.path(percentEncoded: false)]) }
+
+        let staged = work.appending(path: "staging/Steam.app")
+        try FileManager.default.createDirectory(at: staged, withIntermediateDirectories: true)
+        try Data("valve".utf8).write(to: staged.appending(path: "marker"))
+        let app = mount.appending(path: "Steam.app")
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+        try Data("current".utf8).write(to: app.appending(path: "marker"))
+
+        var checked: [URL] = []
+        #expect(throws: StepFailure.self) {
+            try SteamRepair.replace(app, with: staged) {
+                checked.append($0)
+                throw StepFailure(step: "test", detail: "altered by the copy")
+            }
+        }
+
+        #expect(checked.count == 1)
+        #expect(checked.first?.deletingLastPathComponent().path == mount.path)
+        #expect(try String(contentsOf: app.appending(path: "marker"), encoding: .utf8) == "current")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: mount.path(percentEncoded: false))
+            .filter { $0.hasPrefix(".Steam.app.") }.isEmpty)
     }
 
     // The wording is defined once on PinnedDownload.Progress so repair and the fetcher
